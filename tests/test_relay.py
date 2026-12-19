@@ -1,0 +1,142 @@
+"""Offline tests: signing round-trip, auth, CORS, staleness, parsing.
+
+Run from the repo root:  python -m unittest discover -s tests
+The fake upstream only checks that our signature verifies under the matching
+public key; it cannot prove the real API accepts it (that is the live shape check).
+"""
+
+import asyncio
+import base64
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+import relay
+from signer import load_private_key, sign_headers
+
+SEED = bytes(range(32))
+SECRET_32 = base64.b64encode(SEED).decode()
+PUB = Ed25519PrivateKey.from_private_bytes(SEED).public_key()
+TOKEN = "t" * 32
+ORIGIN = "https://mountainsilence.github.io"
+
+
+class SignerTests(unittest.TestCase):
+    def test_32_and_64_byte_secrets_give_same_key(self):
+        k32 = load_private_key(SECRET_32)
+        k64 = load_private_key(base64.b64encode(SEED + bytes(32)).decode())
+        self.assertEqual(k32.sign(b"x"), k64.sign(b"x"))
+
+    def test_bad_length_rejected_without_leaking(self):
+        secret = base64.b64encode(b"short-secret-value").decode()
+        with self.assertRaises(ValueError) as cm:
+            load_private_key(secret)
+        self.assertNotIn("short-secret", str(cm.exception))
+
+    def test_signature_verifies_over_ts_method_path(self):
+        key = load_private_key(SECRET_32)
+        h = sign_headers("kid", key, "get", "/v1/portfolio/positions", now_ms=1700000000000)
+        PUB.verify(base64.b64decode(h["X-PM-Signature"]), b"1700000000000GET/v1/portfolio/positions")
+        self.assertEqual(h["X-PM-Access-Key"], "kid")
+
+
+class ParseTests(unittest.TestCase):
+    def test_map_shape_signs_and_zero(self):
+        payload = {"positions": {
+            "a-market": {"netPositionDecimal": "12.5"},
+            "b-market": {"netPositionDecimal": "-3"},
+            "c-market": {"netPositionDecimal": "0"},
+            "d-market": {"netPositionDecimal": "oops"},
+        }, "nextCursor": ""}
+        out, unparsed, top, pos = relay.parse_positions(payload)
+        self.assertEqual(out, {"a-market": "YES", "b-market": "NO"})
+        self.assertEqual(unparsed, 1)
+        self.assertEqual(top, ["nextCursor", "positions"])
+
+    def test_missing_positions_raises(self):
+        with self.assertRaises(ValueError):
+            relay.parse_positions({"nope": 1})
+
+
+def upstream_app(calls):
+    async def handler(request):
+        h = request.headers
+        PUB.verify(base64.b64decode(h["X-PM-Signature"]),
+                   f'{h["X-PM-Timestamp"]}GET{request.path}'.encode())
+        calls.append(request.query.get("cursor"))
+        if request.query.get("cursor") == "p2":
+            return web.json_response({"positions": {"two": {"netPositionDecimal": "-1"}}})
+        return web.json_response({"positions": {"one": {"netPositionDecimal": "5"}}, "nextCursor": "p2"})
+    app = web.Application()
+    app.router.add_get(relay.POSITIONS_PATH, handler)
+    return app
+
+
+class RelayTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.calls = []
+        self.up = TestServer(upstream_app(self.calls))
+        await self.up.start_server()
+        env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN,
+               "PM_API_BASE": str(self.up.make_url("")).rstrip("/"), "POLL_SECONDS": "0.05"}
+        self.client = TestClient(TestServer(relay.make_app(relay.Config(env))))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await self.up.close()
+
+    async def wait_fresh(self):
+        for _ in range(100):
+            r = await self.client.get("/positions", headers={"Authorization": f"Bearer {TOKEN}"})
+            if r.status == 200:
+                return r
+            await asyncio.sleep(0.02)
+        self.fail("never became fresh")
+
+    async def test_positions_paginated_signed_and_authed(self):
+        r = await self.wait_fresh()
+        body = await r.json()
+        self.assertEqual(body["positions"], {"one": "YES", "two": "NO"})
+        self.assertIn("p2", self.calls)
+        self.assertEqual(r.headers["Cache-Control"], "no-store")
+
+    async def test_requires_bearer(self):
+        await self.wait_fresh()
+        for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": TOKEN}):
+            r = await self.client.get("/positions", headers=headers)
+            self.assertEqual(r.status, 401)
+
+    async def test_cors_only_for_allowed_origin(self):
+        r = await self.client.get("/health", headers={"Origin": ORIGIN})
+        self.assertEqual(r.headers.get("Access-Control-Allow-Origin"), ORIGIN)
+        r = await self.client.get("/health", headers={"Origin": "https://evil.example"})
+        self.assertNotIn("Access-Control-Allow-Origin", r.headers)
+        r = await self.client.options("/positions", headers={
+            "Origin": ORIGIN, "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization"})
+        self.assertEqual(r.status, 204)
+        self.assertEqual(r.headers.get("Access-Control-Allow-Headers"), "Authorization")
+
+    async def test_health_has_no_position_data(self):
+        await self.wait_fresh()
+        text = await (await self.client.get("/health")).text()
+        self.assertNotIn("one", text.replace("lastSuccessAgeSec", ""))
+        self.assertNotIn("YES", text)
+
+    async def test_stale_returns_503(self):
+        await self.wait_fresh()
+        self.client.app["state"].ok_at -= 10_000
+        self.client.app["poller"].cancel()
+        r = await self.client.get("/positions", headers={"Authorization": f"Bearer {TOKEN}"})
+        self.assertEqual(r.status, 503)
+
+
+if __name__ == "__main__":
+    unittest.main()
