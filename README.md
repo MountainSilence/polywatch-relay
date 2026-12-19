@@ -14,6 +14,7 @@ live order books. Today it only does REST polling.
 - `GET /positions` — requires `Authorization: Bearer <RELAY_TOKEN>`. Returns
   `{"asOf": <epoch s>, "positions": {"<market slug>": "YES" | "NO"}}`. Returns 503 if the last
   successful poll is older than `STALE_SECONDS`, so the page never shows stale markers as current.
+  Expired (settled) positions are left out; only live ones count as held.
 - CORS allows only `ALLOWED_ORIGIN`.
 
 ## Configuration (environment variables; set in Railway, never in the repo)

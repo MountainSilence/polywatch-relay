@@ -12,6 +12,7 @@ import asyncio
 import hmac
 import logging
 import os
+import sys
 import time
 from decimal import Decimal, InvalidOperation
 
@@ -52,10 +53,14 @@ class State:
         self.ok_epoch = None         # wall-clock time of last successful poll
         self.last_error = None       # short class/status string, no payloads
         self.shape = None            # field names seen, to log only on change
+        self.summary = None          # count summary, to log only on change
 
 
 def parse_positions(payload):
-    """Return ({slug: side}, unparsed_count, top_keys, position_keys)."""
+    """Return ({slug: side}, {"unparsed": n, "expired": n}, top_keys, position_keys).
+
+    Expired positions (settled markets) are left out: HELD means a live position.
+    """
     if not isinstance(payload, dict):
         raise ValueError("response is not an object")
     raw = payload.get("positions")
@@ -65,13 +70,16 @@ def parse_positions(payload):
         items = [(p.get("marketSlug") or p.get("slug"), p) for p in raw if isinstance(p, dict)]
     else:
         raise ValueError("no positions field")
-    out, unparsed = {}, 0
+    out, unparsed, expired = {}, 0, 0
     pos_keys = set()
     for slug, p in items:
         if not isinstance(p, dict):
             unparsed += 1
             continue
         pos_keys.update(p.keys())
+        if p.get("expired") is True:
+            expired += 1
+            continue
         qty = p.get("netPositionDecimal", p.get("netPosition"))
         try:
             q = Decimal(str(qty))
@@ -81,11 +89,13 @@ def parse_positions(payload):
         if not slug or q == 0:
             continue
         out[slug] = "YES" if q > 0 else "NO"
-    return out, unparsed, sorted(payload.keys()), sorted(pos_keys)
+    return out, {"unparsed": unparsed, "expired": expired}, sorted(payload.keys()), sorted(pos_keys)
 
 
 async def fetch_positions(cfg, key, session):
-    merged, unparsed_total = {}, 0
+    """Return (positions, stats, top_keys, pos_keys); stats are counts/flags only."""
+    merged = {}
+    stats = {"unparsed": 0, "expired": 0, "pages": 0, "eof": None, "truncated": False}
     top_keys, pos_keys = [], []
     cursor, seen = None, set()
     for _ in range(MAX_PAGES):
@@ -96,14 +106,19 @@ async def fetch_positions(cfg, key, session):
                 ra = r.headers.get("Retry-After")
                 raise UpstreamError(r.status, float(ra) if ra and ra.replace(".", "", 1).isdigit() else None)
             payload = await r.json(content_type=None)
-        page, unparsed, top_keys, pos_keys = parse_positions(payload)
+        page, page_stats, top_keys, pos_keys = parse_positions(payload)
         merged.update(page)
-        unparsed_total += unparsed
+        stats["unparsed"] += page_stats["unparsed"]
+        stats["expired"] += page_stats["expired"]
+        stats["pages"] += 1
+        stats["eof"] = payload.get("eof")
         cursor = payload.get("nextCursor")
         if not cursor or cursor in seen:
             break
         seen.add(cursor)
-    return merged, unparsed_total, top_keys, pos_keys
+    else:
+        stats["truncated"] = True  # hit MAX_PAGES with a cursor still pending
+    return merged, stats, top_keys, pos_keys
 
 
 async def poll_loop(app):
@@ -113,7 +128,7 @@ async def poll_loop(app):
     while True:
         delay = cfg.poll_seconds
         try:
-            positions, unparsed, top_keys, pos_keys = await fetch_positions(cfg, key, session)
+            positions, stats, top_keys, pos_keys = await fetch_positions(cfg, key, session)
             state.positions = positions
             state.ok_at = time.monotonic()
             state.ok_epoch = time.time()
@@ -122,8 +137,13 @@ async def poll_loop(app):
             shape = (tuple(top_keys), tuple(pos_keys))
             if shape != state.shape:
                 state.shape = shape
-                log.info("positions shape: top-level fields=%s position fields=%s count=%d unparsed=%d",
-                         top_keys, pos_keys, len(positions), unparsed)
+                log.info("positions shape: top-level fields=%s position fields=%s", top_keys, pos_keys)
+            summary = (len(positions), stats["expired"], stats["unparsed"], stats["pages"],
+                       stats["eof"], stats["truncated"])
+            if summary != state.summary:
+                state.summary = summary
+                log.info("poll summary: held=%d expired_skipped=%d unparsed=%d pages=%d eof=%s truncated=%s",
+                         *summary)
         except asyncio.CancelledError:
             raise
         except UpstreamError as e:
@@ -236,6 +256,7 @@ def make_app(cfg=None):
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                        format="%(asctime)s %(levelname)s %(message)s")
     cfg = Config()
     web.run_app(make_app(cfg), host="0.0.0.0", port=cfg.port, access_log=None)

@@ -53,10 +53,12 @@ class ParseTests(unittest.TestCase):
             "b-market": {"netPositionDecimal": "-3"},
             "c-market": {"netPositionDecimal": "0"},
             "d-market": {"netPositionDecimal": "oops"},
+            "e-market": {"netPositionDecimal": "9", "expired": True},
+            "f-market": {"netPositionDecimal": "2", "expired": False},
         }, "nextCursor": ""}
-        out, unparsed, top, pos = relay.parse_positions(payload)
-        self.assertEqual(out, {"a-market": "YES", "b-market": "NO"})
-        self.assertEqual(unparsed, 1)
+        out, stats, top, pos = relay.parse_positions(payload)
+        self.assertEqual(out, {"a-market": "YES", "b-market": "NO", "f-market": "YES"})
+        self.assertEqual(stats, {"unparsed": 1, "expired": 1})
         self.assertEqual(top, ["nextCursor", "positions"])
 
     def test_missing_positions_raises(self):
@@ -106,6 +108,11 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["positions"], {"one": "YES", "two": "NO"})
         self.assertIn("p2", self.calls)
         self.assertEqual(r.headers["Cache-Control"], "no-store")
+
+    async def test_page_stats_counts_only(self):
+        await self.wait_fresh()
+        st = self.client.app["state"]
+        self.assertEqual(st.summary, (2, 0, 0, 2, None, False))
 
     async def test_requires_bearer(self):
         await self.wait_fresh()
