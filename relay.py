@@ -24,6 +24,7 @@ from decimal import Decimal, InvalidOperation
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError, web
 
 from signer import load_private_key, sign_headers
+import rowmath
 
 log = logging.getLogger("relay")
 
@@ -114,12 +115,26 @@ class UpstreamError(Exception):
         self.retry_after = retry_after
 
 
+def _parse_tiers(text):
+    out = set()
+    for x in (text or "").split(","):
+        try:
+            v = int(x.strip())
+        except ValueError:
+            continue
+        if v > 0:
+            out.add(v)
+    return sorted(out) or [10, 20, 50, 100, 200]
+
+
 class Config:
     def __init__(self, env=None):
         env = os.environ if env is None else env
         self.key_id = env.get("PM_KEY_ID", "").strip()
         self.secret = env.get("PM_SECRET", "").strip()
         self.token = env.get("RELAY_TOKEN", "").strip()
+        self.public_token = env.get("PUBLIC_TOKEN", "").strip()            # optional second token: may read /rows (public market data) but never /positions or /books
+        self.tiers = _parse_tiers(env.get("TIERS", "10,20,50,100,200"))      # win sizes every row summary carries ($)
         self.api_base = env.get("PM_API_BASE", "https://api.polymarket.us").rstrip("/")
         self.allowed_origin = env.get("ALLOWED_ORIGIN", "https://mountainsilence.github.io").strip()
         self.poll_seconds = float(env.get("POLL_SECONDS", "20"))
@@ -167,6 +182,9 @@ class State:
         self.cand_ends = {}          # slug -> epoch end time the scan published for each candidate (accurate; preferred over the market-record lookup)
         self.cand_ends = {}          # slug -> epoch end time the scan published for each candidate (accurate; beats a market-record lookup)
         self.cand_at = None          # monotonic time of the last successful candidate read
+        self.cand_meta = {}          # slug -> (side, fee) the scan chose for each candidate: what the row summaries need to read a book
+        self.rows_cache = {}         # slug -> (book text it was computed from, meta, summary): a summary is recomputed only when its book changes
+        self.rows_log = None         # row-summary counts, to log only on change
         self.books = {}              # slug -> (epoch fetched, JSON text of the public book); public data
         self.demand_at = None        # monotonic time of the last /positions or /books request
         self.wake = None             # asyncio.Event set by a request so the book loop starts at once
@@ -544,6 +562,10 @@ async def read_candidates(app):
         state.cand = [x for x in slugs if isinstance(x, str) and x][: cfg.books_max]
         ends = data.get("ends")
         state.cand_ends = {k: int(v) for k, v in ends.items() if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0} if isinstance(ends, dict) else {}
+        meta = data.get("meta")
+        state.cand_meta = {k: (v[0], float(v[1])) for k, v in meta.items()
+                           if isinstance(k, str) and isinstance(v, list) and len(v) == 2 and v[0] in ("YES", "NO")
+                           and isinstance(v[1], (int, float)) and not isinstance(v[1], bool) and 0 <= v[1] <= 1} if isinstance(meta, dict) else {}
         state.cand_at = time.monotonic()
         note = None
     except asyncio.CancelledError:
@@ -1062,6 +1084,62 @@ async def books(request):
     return resp
 
 
+def _rows_scope(request):
+    """'full' for the relay token, 'public' for the optional public token, else None."""
+    cfg = request.app["cfg"]
+    if _bearer_ok(request, cfg.token):
+        return "full"
+    if cfg.public_token and _bearer_ok(request, cfg.public_token):
+        return "public"
+    return None
+
+
+def row_summaries(app):
+    """slug -> (at, summary) for every book held: the page's per-row numbers for every win size, computed here once."""
+    cfg, state = app["cfg"], app["state"]
+    now = int(time.time())
+    live = state.stream_state == "ok"
+    out, bad = {}, 0
+    for slug, (at, text) in list(state.books.items()):
+        meta = state.cand_meta.get(slug)
+        hit = state.rows_cache.get(slug)
+        if hit is not None and hit[0] is text and hit[1] == meta:
+            summ = hit[2]
+        else:
+            try:
+                j = json.loads(text)
+                summ = rowmath.summarize(j.get("marketData", j), meta[0] if meta else None, meta[1] if meta else None, cfg.tiers)
+            except Exception:
+                summ = None
+            state.rows_cache[slug] = (text, meta, summ)
+        if summ is None:
+            bad += 1
+            continue
+        out[slug] = (int(now if live and slug in state.subscribed else at), summ)
+    for k in [k for k in state.rows_cache if k not in state.books]:
+        del state.rows_cache[k]
+    note = "rows: served=%d unreadable=%d with_meta=%d" % (len(out), bad, sum(1 for k in out if k in state.cand_meta))
+    if note != state.rows_log:
+        state.rows_log = note
+        log.info(note)
+    return out
+
+
+async def rows(request):
+    """Per-row summaries (public market data) for candidates + held markets; the relay token or the optional public token may read it."""
+    cfg, state = request.app["cfg"], request.app["state"]
+    scope = _rows_scope(request)
+    if scope is None:
+        return web.json_response({"error": "unauthorized"}, status=401, headers={"Cache-Control": "no-store"})
+    _demand(state)
+    summ = row_summaries(request.app)
+    body = {"asOf": int(time.time()), "staleAfter": int(cfg.book_stale_seconds), "scope": scope, "tiers": cfg.tiers,
+            "rows": {k: {"at": at, "s": s} for k, (at, s) in summ.items()}}
+    resp = web.Response(text=json.dumps(body, separators=(",", ":")), content_type="application/json", headers={"Cache-Control": "no-store"})
+    resp.enable_compression()
+    return resp
+
+
 async def positions(request):
     cfg, state = request.app["cfg"], request.app["state"]
     if not _bearer_ok(request, cfg.token):
@@ -1125,6 +1203,7 @@ def make_app(cfg=None):
     app.router.add_get("/health", health)
     app.router.add_get("/positions", positions)
     app.router.add_get("/books", books)
+    app.router.add_get("/rows", rows)
     app.router.add_route("OPTIONS", "/{tail:.*}", preflight)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)

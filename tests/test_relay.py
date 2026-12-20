@@ -16,6 +16,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import rowmath
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -453,6 +454,31 @@ class WsProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("handshake refused with status 401", text)
 
 
+class RowMathFixtureTests(unittest.TestCase):
+    """rowmath.summarize must reproduce tests/fixtures/rows.json (a copy of polywatch/dev/fixtures/rows.json, generated from the scan's own Python)."""
+
+    def close(self, a, b):
+        if isinstance(a, dict):
+            return isinstance(b, dict) and set(a) == set(b) and all(self.close(a[k], b[k]) for k in a)
+        if isinstance(a, list):
+            return isinstance(b, list) and len(a) == len(b) and all(self.close(x, y) for x, y in zip(a, b))
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+            return abs(a - b) <= 2e-6
+        return a == b
+
+    def test_every_fixture_case(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "rows.json"), encoding="utf-8") as f:
+            fx = json.load(f)
+        self.assertGreaterEqual(len(fx["cases"]), 80)
+        self.assertEqual(rowmath.CAP, fx["cap"])
+        bad = []
+        for c in fx["cases"]:
+            got = rowmath.summarize(c["md"], c["side"], c["fee"], fx["tiers"])
+            if not self.close(json.loads(json.dumps(got)), c["expected"]):
+                bad.append(c["name"])
+        self.assertEqual(bad, [])
+
+
 class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
     """Books fed by the markets stream: the book each subscription answers with, live updates, REST fallback, reconnects, reconcile."""
 
@@ -503,7 +529,8 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"marketData": self.book(bid, ask)})
 
         async def cand(request):
-            return web.json_response({"slugs": self.cands, "ends": {"c1": 1797915600, "c2": "soon", "c3": -5}})
+            return web.json_response({"slugs": self.cands, "ends": {"c1": 1797915600, "c2": "soon", "c3": -5},
+                                      "meta": {"c1": ["YES", 0.10], "c2": ["NO", 0.11], "c3": ["MAYBE", 0.1], "late": ["YES", 5], "zz": "junk"}})
 
         up.router.add_get("/v1/ws/markets", ws_markets)
         up.router.add_get("/gw/markets/{slug}/book", rest_book)
@@ -673,6 +700,86 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         await self.push("c1", "0.77")
         body = await self.books(["c1"], until=lambda b: self.bid_of(b, "c1") == "0.77")
         self.assertEqual(self.rest_calls, [])
+
+    async def rows(self, tok=None, want=(), until=lambda b: True, tries=200):
+        hdr = self.auth if tok is None else {"Authorization": f"Bearer {tok}"}
+        for _ in range(tries):
+            r = await self.client.get("/rows", headers=hdr)
+            if r.status != 200:
+                return r.status, None
+            body = await r.json()
+            if set(want) <= set(body["rows"]) and until(body):
+                return 200, body
+            await asyncio.sleep(0.02)
+        self.fail("rows never matched")
+
+    async def test_rows_carry_summaries_for_every_tier_and_only_for_candidates_with_meta(self):
+        await self.start()
+        status, body = await self.rows(want=["c1", "c2", "c3", "one", "two"])
+        self.assertEqual(body["scope"], "full")
+        self.assertEqual(body["tiers"], [10, 20, 50, 100, 200])
+        c1, c2, c3, one = (body["rows"][k]["s"] for k in ("c1", "c2", "c3", "one"))
+        self.assertEqual(c1["o"], 1)
+        self.assertAlmostEqual(c1["p"], 0.91)
+        self.assertEqual(c1["L"]["p0"], 0.92)                        # YES buys the offers
+        self.assertEqual(c1["L"]["w"], {})                           # a 7-contract offer pays nothing near $10
+        self.assertEqual(c2["L"]["p0"], 0.10)                        # NO buys against the bids at 1 - bid
+        self.assertIsNone(c3["L"])                                   # meta with an unknown side is dropped: no lines, the probability still comes
+        self.assertAlmostEqual(c3["p"], 0.91)
+        self.assertIsNone(one["L"])                                  # held market that is not a candidate: probability only
+        self.assertAlmostEqual(one["p"], 0.91)
+        self.assertEqual(c1["st"]["oi"], 9.0)
+        self.assertNotIn("late", self.state.cand_meta)               # fee out of range
+        self.assertNotIn("zz", self.state.cand_meta)
+
+    async def test_rows_follow_the_stream_and_deep_books_pay_each_tier(self):
+        await self.start()
+        await self.rows(want=["c1"])
+        deep = {"state": "MARKET_STATE_OPEN", "marketSlug": "c1", "bids": [{"px": self.PX("0.90"), "qty": "500"}],
+                "offers": [{"px": self.PX("0.92"), "qty": "4000"}], "stats": {"openInterest": "7", "sharesTraded": "99"}}
+        for ws in self.sockets:
+            await ws.send_json({"marketData": deep, "requestId": "x", "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"})
+        status, body = await self.rows(want=["c1"], until=lambda b: len(b["rows"]["c1"]["s"]["L"]["w"]) == 5)
+        w = body["rows"]["c1"]["s"]["L"]["w"]
+        self.assertEqual(sorted(w, key=int), ["10", "20", "50", "100", "200"])
+        self.assertAlmostEqual(w["10"][0], rowmath.walk([(0.92, 4000.0, 0.10)], 10)[0], places=4)   # stake to win $10 at the 92c offer with a 10% fee
+        self.assertEqual(body["rows"]["c1"]["s"]["st"]["oi"], 7.0)
+
+    async def test_rows_tokens_public_token_reads_rows_only(self):
+        pub = "P" * 30
+        await self.start(PUBLIC_TOKEN=pub)
+        status, _ = await self.rows(tok="nope")
+        self.assertEqual(status, 401)
+        r = await self.client.get("/rows")
+        self.assertEqual(r.status, 401)
+        status, body = await self.rows(tok=pub, want=["c1"])
+        self.assertEqual((status, body["scope"]), (200, "public"))
+        for path in ("/positions", "/books"):
+            r = await self.client.get(path, headers={"Authorization": f"Bearer {pub}"})
+            self.assertEqual(r.status, 401, path)
+        r = await self.client.get("/rows", headers={"Authorization": "Bearer " + "x" * 30})
+        self.assertEqual(r.status, 401)
+
+    async def test_public_token_is_off_unless_configured(self):
+        await self.start()
+        r = await self.client.get("/rows", headers={"Authorization": "Bearer "})
+        self.assertEqual(r.status, 401)
+
+    async def test_tiers_can_be_configured_and_junk_is_dropped(self):
+        await self.start(TIERS="5, 25,x,-3,25")
+        status, body = await self.rows(want=["c1"])
+        self.assertEqual(body["tiers"], [5, 25])
+
+    async def test_rows_log_counts_only(self):
+        with self.assertLogs("relay", level="INFO") as cm:
+            await self.start()
+            await self.rows(want=["c1", "c2", "c3", "one", "two"])
+        lines = [x for x in cm.output if "rows: served=" in x]
+        self.assertTrue(lines)
+        self.assertRegex(lines[-1], r"rows: served=5 unreadable=0 with_meta=2")
+        for line in lines:
+            for slug in ("c1", "c2", "c3", "one", "two"):
+                self.assertNotRegex(line, r"\b%s\b" % slug)
 
     async def test_stats_line_counts_messages_without_slugs(self):
         with self.assertLogs("relay", level="INFO") as cm:
