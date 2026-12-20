@@ -717,7 +717,7 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         status, body = await self.rows(want=["c1", "c2", "c3", "one", "two"])
         self.assertEqual(body["scope"], "full")
-        self.assertEqual(body["tiers"], [5, 10, 20, 50, 100, 200])
+        self.assertEqual(body["tiers"], [5, 10, 20, 50, 100, 200, 500, 1000])
         c1, c2, c3, one = (body["rows"][k]["s"] for k in ("c1", "c2", "c3", "one"))
         self.assertEqual(c1["o"], 1)
         self.assertAlmostEqual(c1["p"], 0.91)
