@@ -332,6 +332,80 @@ class BooksTests(unittest.IsolatedAsyncioTestCase):
             self.assertRegex(line, r"books: wanted=\d+ ok=\d+ failed=\d+ bytes=\d+ took=[\d.]+s codes=\{[^a-z]*\}")
 
 
+class WsProbeTests(unittest.IsolatedAsyncioTestCase):
+    """The markets-stream probe against a fake stream: signed handshake, three subscriptions, counts-only logging."""
+
+    async def run_probe(self, refuse=False):
+        self.seen = {}
+        up = upstream_app([])
+
+        async def ws_markets(request):
+            h = request.headers
+            PUB.verify(base64.b64decode(h["X-PM-Signature"]), f'{h["X-PM-Timestamp"]}GET{request.path}'.encode())
+            self.seen["key"] = h["X-PM-Access-Key"]
+            if refuse:
+                return web.Response(status=401)
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            self.seen["subs"] = [await ws.receive_json() for _ in range(3)]
+            px = lambda v: {"value": v, "currency": "USD"}
+            book = lambda n: {"marketData": {"marketSlug": "c1", "state": "MARKET_STATE_OPEN",
+                                             "bids": [{"px": px("0.90"), "qty": "10"}, {"px": px("0.89"), "qty": "5"}][:n],
+                                             "offers": [{"px": px("0.92"), "qty": "7"}],
+                                             "stats": {"lastTradePx": px("0.91"), "sharesTraded": "100", "openInterest": "50"},
+                                             "transactTime": "2026-12-19T00:00:00Z"}}
+            await ws.send_json({"heartbeat": {}})
+            for n in (2, 2, 1):
+                await ws.send_json(book(n))
+            await ws.send_json({"marketDataLite": {"marketSlug": "c1", "currentPx": px("0.91"), "bestBid": px("0.90")}})
+            async for _ in ws:
+                pass
+            return ws
+
+        async def cand(request):
+            return web.json_response({"slugs": ["c1", "c2", "bad", "one"]})
+
+        up.router.add_get("/v1/ws/markets", ws_markets)
+        up.router.add_get("/cand.json", cand)
+        server = TestServer(up)
+        await server.start_server()
+        base = str(server.make_url("")).rstrip("/")
+        env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN, "PM_API_BASE": base, "POLL_SECONDS": "5",
+               "GATEWAY_BASE": base + "/gw", "CANDIDATES_URL": base + "/cand.json", "WS_PROBE_DELAY": "0", "WS_PROBE_SECONDS": "0.6"}
+        try:
+            with self.assertLogs("relay", level="INFO") as cm:
+                client = TestClient(TestServer(relay.make_app(relay.Config(env))))
+                await client.start_server()
+                await asyncio.wait_for(client.app["wsprobe"], timeout=10)
+                await client.close()
+        finally:
+            await server.close()
+        return "\n".join(x for x in cm.output if "ws probe" in x)
+
+    async def test_probe_learns_shapes_and_logs_counts_only(self):
+        text = await self.run_probe()
+        self.assertEqual(self.seen["key"], "kid")
+        subs = [m["subscribe"] for m in self.seen["subs"]]
+        self.assertEqual([s["subscriptionType"] for s in subs], list(relay.WS_TYPES))
+        self.assertEqual(len({s["requestId"] for s in subs}), 3)
+        self.assertEqual(subs[0]["marketSlugs"], ["c1", "c2", "bad"])
+        self.assertIn("connected, subscribed to 3 markets x 3 types", text)
+        self.assertIn("ws probe message marketData: count=3", text)
+        self.assertIn("ws probe message heartbeat: count=1", text)
+        self.assertIn("ws probe message marketDataLite: count=1", text)
+        self.assertIn("bids:list[2]", text)                    # shape: field names with types
+        self.assertIn("MARKET_STATE_OPEN", text)               # protocol constants are fine to log
+        self.assertIn("markets=1 first_message_levels bids=2..2 offers=1..1 | later_messages=2 levels bids=1..2 offers=1..1 | same_as_previous=1 different=1 | best_first_order=True", text)
+        for slug in ("c1", "c2", "bad", "one"):
+            self.assertNotRegex(text, r"\b%s\b" % slug)       # no market names
+        for value in ("0.90", "0.92", "0.91", "2026-12-19"):
+            self.assertNotIn(value, text)                      # no prices, quantities or times
+
+    async def test_refused_handshake_is_reported_with_its_status(self):
+        text = await self.run_probe(refuse=True)
+        self.assertIn("handshake refused with status 401", text)
+
+
 class ProbeTests(unittest.TestCase):
     def test_probe_reports_types_not_values(self):
         payload = {"positions": {"secret-slug": {

@@ -37,6 +37,7 @@ live order books. Today it only does REST polling.
 | `CANDIDATE_SECONDS` | no | Default 60: re-read the candidate list at most this often |
 | `BOOK_STALE_SECONDS` | no | Default 90: sent to the page as `staleAfter` |
 | `BOOK_WORKERS` / `BOOKS_MAX` | no | Defaults 6 / 600 |
+| `WS_PROBE` | no | Default on; set `0` to disable. Once per start, 30 s (`WS_PROBE_DELAY`) after boot, the relay opens one read-only connection to `wss://api.polymarket.us/v1/ws/markets` for `WS_PROBE_SECONDS` (90), subscribes to 3 markets x 3 subscription types, and logs only message kinds, counts, timings, field names and types, level counts and protocol constants (never slugs, prices, quantities or times). It exists to learn the stream's shapes before building on it |
 | `PORT` | no | Railway sets this |
 
 ## Privacy rules

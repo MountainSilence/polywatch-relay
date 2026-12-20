@@ -13,12 +13,14 @@ import hmac
 import json
 import logging
 import os
+import re
+import statistics
 import sys
 import time
 from urllib.parse import quote
 from decimal import Decimal, InvalidOperation
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, WSMsgType, WSServerHandshakeError, web
 
 from signer import load_private_key, sign_headers
 
@@ -129,6 +131,9 @@ class Config:
         self.book_stale_seconds = float(env.get("BOOK_STALE_SECONDS", "90"))  # a book older than this is not trusted by the page
         self.book_workers = int(env.get("BOOK_WORKERS", "6"))
         self.books_max = int(env.get("BOOKS_MAX", "600"))
+        self.ws_probe = env.get("WS_PROBE", "1").strip() != "0"            # one read-only look at the markets stream per start
+        self.ws_probe_delay = float(env.get("WS_PROBE_DELAY", "30"))
+        self.ws_probe_seconds = float(env.get("WS_PROBE_SECONDS", "90"))
         self.port = int(env.get("PORT", "8080"))
 
 
@@ -479,6 +484,153 @@ async def book_loop(app):
         await asyncio.sleep(backoff or max(0.05, cfg.book_seconds - (time.monotonic() - started)))
 
 
+# ---- markets WebSocket probe: learn the stream's message shapes. Read-only; logs counts, timings, field names and types only ----
+
+WS_TYPES = ("SUBSCRIPTION_TYPE_MARKET_DATA", "SUBSCRIPTION_TYPE_MARKET_DATA_LITE", "SUBSCRIPTION_TYPE_TRADE")
+_ENUM = re.compile(r"[A-Z][A-Z0-9]*(_[A-Z0-9]+)+")
+
+
+def _enums(v, out):
+    """Collect protocol constants such as MARKET_STATE_OPEN (never slugs, titles or numbers) from message values."""
+    if isinstance(v, str):
+        if len(v) < 60 and _ENUM.fullmatch(v):
+            out.add(v)
+    elif isinstance(v, list):
+        for x in v:
+            _enums(x, out)
+    elif isinstance(v, dict):
+        for x in v.values():
+            _enums(x, out)
+
+
+def _levels(payload):
+    """(bids, offers) when this looks like an order book message, else None."""
+    if isinstance(payload, dict) and isinstance(payload.get("bids"), list) and isinstance(payload.get("offers"), list):
+        return payload["bids"], payload["offers"]
+    return None
+
+
+def _px_qty(level):
+    px = _num(level.get("px")) if isinstance(level, dict) else None
+    qty = _num(level.get("qty")) if isinstance(level, dict) else None
+    return (None if px is None else str(px), None if qty is None else str(qty))
+
+
+def _spread(xs):
+    return "-" if not xs else "%.1f/%.1f/%.1f" % (min(xs), statistics.median(xs), max(xs))
+
+
+class WsProbe:
+    """Aggregates what the stream sends. Everything it reports is a count, a timing, a field name or a type."""
+
+    def __init__(self):
+        self.kinds = {}      # top-level keys of a message -> {n, t[], shape, enums}
+        self.books = {}      # market (kept in memory only) -> [signature of each book message]
+        self.level_counts = {"first": [], "later": []}
+        self.order_ok = True
+        self.t0 = time.monotonic()
+
+    def add(self, msg):
+        if not isinstance(msg, dict):
+            self.kinds.setdefault("non-object", {"n": 0, "t": [], "shape": type(msg).__name__, "enums": set()})["n"] += 1
+            return
+        kind = "+".join(sorted(msg)) or "empty"
+        k = self.kinds.setdefault(kind, {"n": 0, "t": [], "shape": None, "enums": set()})
+        k["n"] += 1
+        k["t"].append(time.monotonic() - self.t0)
+        _enums(msg, k["enums"])
+        if k["shape"] is None:
+            k["shape"] = _describe(msg)   # the payload's own fields with their types
+            inner = next(iter(msg.values()), None)
+            lv = _levels(inner)
+            if lv:
+                k["shape"] += " | level=" + (_describe(lv[0][0]) if lv[0] else "none") + " | stats=" + _describe(inner.get("stats"))
+        for inner in msg.values():
+            lv = _levels(inner)
+            if not lv:
+                continue
+            bids, offers = lv
+            sig = tuple(_px_qty(x) for x in bids) + (None,) + tuple(_px_qty(x) for x in offers)
+            hist = self.books.setdefault(str(inner.get("marketSlug")), [])
+            (self.level_counts["later"] if hist else self.level_counts["first"]).append((len(bids), len(offers)))
+            hist.append(sig)
+            try:
+                bp = [Decimal(_px_qty(x)[0]) for x in bids if _px_qty(x)[0] is not None]
+                op = [Decimal(_px_qty(x)[0]) for x in offers if _px_qty(x)[0] is not None]
+                self.order_ok &= bp == sorted(bp, reverse=True) and op == sorted(op)
+            except Exception:
+                self.order_ok = False
+
+    def lines(self):
+        out = []
+        for kind, k in sorted(self.kinds.items()):
+            gaps = [b - a for a, b in zip(k["t"], k["t"][1:])]
+            out.append("ws probe message %s: count=%d gap_s(min/median/max)=%s enums=%s shape=%s"
+                       % (kind, k["n"], _spread(gaps), sorted(k["enums"]), k["shape"]))
+        if self.books:
+            ident = diff = 0
+            for hist in self.books.values():
+                for a, b in zip(hist, hist[1:]):
+                    if a == b:
+                        ident += 1
+                    else:
+                        diff += 1
+            f, l = self.level_counts["first"], self.level_counts["later"]
+            rng = lambda c, i: "-" if not c else "%d..%d" % (min(x[i] for x in c), max(x[i] for x in c))
+            out.append("ws probe book messages: markets=%d first_message_levels bids=%s offers=%s | later_messages=%d levels bids=%s offers=%s "
+                       "| same_as_previous=%d different=%d | best_first_order=%s"
+                       % (len(self.books), rng(f, 0), rng(f, 1), len(l), rng(l, 0), rng(l, 1), ident, diff, self.order_ok))
+        return out
+
+
+async def ws_probe(app):
+    cfg, state, key = app["cfg"], app["state"], app["key"]
+    await asyncio.sleep(cfg.ws_probe_delay)
+    slugs = []
+    for _ in range(5):                       # the candidate list appears after the next scan; held markets are the fallback
+        await read_candidates(app)
+        slugs = (state.cand + list(state.positions))[:3]
+        if slugs:
+            break
+        await asyncio.sleep(60)
+    if not slugs:
+        log.info("ws probe: no markets to subscribe to (no candidate list and no held markets)")
+        return
+    url = cfg.api_base.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/v1/ws/markets"
+    probe, closed = WsProbe(), None
+    try:
+        # its own session: the shared one has a 15 s total timeout, which must not cut a long-lived stream short
+        async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=15)) as ws_session, \
+                ws_session.ws_connect(url, headers=sign_headers(cfg.key_id, key, "GET", "/v1/ws/markets"), heartbeat=20) as ws:
+            for i, typ in enumerate(WS_TYPES):
+                await ws.send_json({"subscribe": {"requestId": f"probe-{i}", "subscriptionType": typ, "marketSlugs": slugs}})
+            end = time.monotonic() + cfg.ws_probe_seconds
+            while (left := end - time.monotonic()) > 0:
+                try:
+                    msg = await ws.receive(timeout=left)
+                except asyncio.TimeoutError:
+                    break
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        probe.add(json.loads(msg.data))
+                    except ValueError:
+                        probe.add("not json")
+                elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
+                    closed = "closed by server (code %s)" % ws.close_code
+                    break
+        log.info("ws probe: connected, subscribed to %d markets x %d types, listened %.0fs, messages=%d, %s",
+                 len(slugs), len(WS_TYPES), time.monotonic() - probe.t0, sum(k["n"] for k in probe.kinds.values()),
+                 closed or "still open at the end")
+    except asyncio.CancelledError:
+        raise
+    except WSServerHandshakeError as e:
+        log.warning("ws probe: handshake refused with status %s", e.status)
+    except Exception as e:
+        log.warning("ws probe: failed: %s", type(e).__name__)
+    for line in probe.lines():
+        log.info(line)
+
+
 # ---- HTTP ----
 
 def _bearer_ok(request, token):
@@ -575,10 +727,12 @@ async def on_startup(app):
         log.error("PM_SECRET could not be loaded: %s", e)
         return
     app["poller"] = asyncio.create_task(poll_loop(app))
+    if cfg.ws_probe:
+        app["wsprobe"] = asyncio.create_task(ws_probe(app))
 
 
 async def on_cleanup(app):
-    for name in ("poller", "booker"):
+    for name in ("poller", "booker", "wsprobe"):
         task = app.get(name)
         if task:
             task.cancel()
