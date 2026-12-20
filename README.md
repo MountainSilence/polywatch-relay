@@ -1,5 +1,10 @@
 # polywatch-relay
 
+> **Moved.** This repo is archived. The relay's code now lives in
+> [`relay/` of MountainSilence/polywatch](https://github.com/MountainSilence/polywatch/tree/main/relay)
+> (moved at this repo's commit `6e85095`, which is where this history ends). Railway deploys from there.
+> This README is kept below as it was when the code moved.
+
 Small always-on service for [Polywatch](https://github.com/MountainSilence/polywatch). It holds the
 Polymarket US API key server-side, polls the account's positions, and serves a minimal,
 token-protected `GET /positions` to the Polywatch page so rows can show a HELD marker.
