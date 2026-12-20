@@ -10,6 +10,7 @@ status codes and field names. Secrets come only from environment variables.
 
 import asyncio
 import hmac
+import json
 import logging
 import os
 import sys
@@ -121,6 +122,13 @@ class Config:
         self.poll_seconds = float(env.get("POLL_SECONDS", "20"))
         self.stale_seconds = float(env.get("STALE_SECONDS", "300"))
         self.gateway_base = env.get("GATEWAY_BASE", "https://gateway.polymarket.us/v1").rstrip("/")
+        self.candidates_url = env.get("CANDIDATES_URL", "https://mountainsilence.github.io/polywatch/candidates.json").strip()
+        self.book_seconds = float(env.get("BOOK_SECONDS", "30"))          # book refresh interval while the page is asking
+        self.demand_seconds = float(env.get("DEMAND_SECONDS", "120"))     # keep refreshing this long after the last request
+        self.cand_seconds = float(env.get("CANDIDATE_SECONDS", "60"))     # re-read the candidate list at most this often
+        self.book_stale_seconds = float(env.get("BOOK_STALE_SECONDS", "90"))  # a book older than this is not trusted by the page
+        self.book_workers = int(env.get("BOOK_WORKERS", "6"))
+        self.books_max = int(env.get("BOOKS_MAX", "600"))
         self.port = int(env.get("PORT", "8080"))
 
 
@@ -139,6 +147,12 @@ class State:
         self.balance = None          # {field: dollars} for the USD entry of /v1/account/balances
         self.balance_at = None       # monotonic time of the last successful balance fetch
         self.balance_log = None      # balance types / errors, to log only on change
+        self.cand = []               # candidate slugs from the scan's public candidates.json
+        self.cand_at = None          # monotonic time of the last successful candidate read
+        self.books = {}              # slug -> (epoch fetched, JSON text of the public book); public data
+        self.demand_at = None        # monotonic time of the last /positions or /books request
+        self.wake = None             # asyncio.Event set by a request so the book loop starts at once
+        self.book_log = None         # last candidate-read problem, to log only on change
 
 
 def _title_outcome(meta):
@@ -370,6 +384,101 @@ async def poll_loop(app):
         await asyncio.sleep(delay)
 
 
+# ---- books: public order books for the scan's candidates plus held markets, kept fresh only while the page is asking ----
+
+async def read_candidates(app):
+    """Refresh state.cand from the scan's candidates.json (public). On failure keep the last list."""
+    cfg, state, session = app["cfg"], app["state"], app["session"]
+    if state.cand_at is not None and time.monotonic() - state.cand_at < cfg.cand_seconds:
+        return
+    try:
+        async with session.get(cfg.candidates_url, headers={"Cache-Control": "no-cache"}) as r:
+            if r.status != 200:
+                raise UpstreamError(r.status)
+            data = json.loads(await r.text())
+        slugs = data.get("slugs") if isinstance(data, dict) else None
+        if not isinstance(slugs, list):
+            raise ValueError("no slugs list")
+        state.cand = [x for x in slugs if isinstance(x, str) and x][: cfg.books_max]
+        state.cand_at = time.monotonic()
+        note = None
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        note = "candidate list unavailable: %s" % (f"status {e.status}" if isinstance(e, UpstreamError) else type(e).__name__)
+    if note != state.book_log:
+        state.book_log = note
+        if note:
+            log.warning(note)
+
+
+async def fetch_book(cfg, session, slug):
+    """Return (status, text); text is the public book JSON when status is 200."""
+    async with session.get(f"{cfg.gateway_base}/markets/{quote(slug, safe='')}/book",
+                           timeout=ClientTimeout(total=8)) as r:
+        if r.status != 200:
+            return r.status, None
+        text = await r.text()
+    json.loads(text)  # must be JSON; garbage is treated as a failure
+    return 200, text
+
+
+async def refresh_books(app):
+    """One pass over candidates + held markets, a few at a time. Returns (ok, failed, throttled, bytes)."""
+    cfg, state, session = app["cfg"], app["state"], app["session"]
+    wanted = list(dict.fromkeys(state.cand + list(state.positions)))[: cfg.books_max]
+    stats = {"ok": 0, "bad": 0, "throttled": 0, "bytes": 0, "codes": {}}
+    queue = list(wanted)
+
+    async def worker():
+        while queue and not stats["throttled"]:
+            slug = queue.pop()
+            try:
+                status, text = await fetch_book(cfg, session, slug)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                status, text = type(e).__name__, None
+            stats["codes"][status] = stats["codes"].get(status, 0) + 1
+            if text is not None:
+                state.books[slug] = (time.time(), text)
+                stats["ok"] += 1
+                stats["bytes"] += len(text)
+            else:
+                stats["bad"] += 1
+                if status == 429:
+                    stats["throttled"] = 1
+
+    await asyncio.gather(*(worker() for _ in range(max(1, cfg.book_workers))))
+    for slug in [k for k in state.books if k not in set(wanted)]:
+        del state.books[slug]   # no longer a candidate or held
+    return wanted, stats
+
+
+async def book_loop(app):
+    cfg, state = app["cfg"], app["state"]
+    backoff = 0.0
+    while True:
+        active = state.demand_at is not None and time.monotonic() - state.demand_at <= cfg.demand_seconds
+        if not active:
+            state.wake.clear()          # nobody is looking: no polling at all until a request arrives
+            await state.wake.wait()
+            continue
+        started = time.monotonic()
+        try:
+            await read_candidates(app)
+            wanted, st = await refresh_books(app)
+            log.info("books: wanted=%d ok=%d failed=%d bytes=%d took=%.1fs codes=%s%s",
+                     len(wanted), st["ok"], st["bad"], st["bytes"], time.monotonic() - started, dict(st["codes"]),
+                     " THROTTLED" if st["throttled"] else "")
+            backoff = min(max(backoff * 2, 30.0), 300.0) if st["throttled"] else 0.0
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("books pass failed: %s", type(e).__name__)
+        await asyncio.sleep(backoff or max(0.05, cfg.book_seconds - (time.monotonic() - started)))
+
+
 # ---- HTTP ----
 
 def _bearer_ok(request, token):
@@ -409,11 +518,32 @@ async def health(request):
                              headers={"Cache-Control": "no-store"})
 
 
+def _demand(state):
+    state.demand_at = time.monotonic()
+    if state.wake is not None:
+        state.wake.set()
+
+
+async def books(request):
+    """Public books (JSON text kept as fetched) for candidates + held markets, each with the epoch it was fetched."""
+    cfg, state = request.app["cfg"], request.app["state"]
+    if not _bearer_ok(request, cfg.token):
+        return web.json_response({"error": "unauthorized"}, status=401, headers={"Cache-Control": "no-store"})
+    _demand(state)
+    now = int(time.time())
+    parts = ['"%s":{"at":%d,"d":%s}' % (json.dumps(k)[1:-1], int(at), text) for k, (at, text) in state.books.items()]
+    body = '{"asOf":%d,"staleAfter":%d,"books":{%s}}' % (now, int(cfg.book_stale_seconds), ",".join(parts))
+    resp = web.Response(text=body, content_type="application/json", headers={"Cache-Control": "no-store"})
+    resp.enable_compression()
+    return resp
+
+
 async def positions(request):
     cfg, state = request.app["cfg"], request.app["state"]
     if not _bearer_ok(request, cfg.token):
         return web.json_response({"error": "unauthorized"}, status=401,
                                  headers={"Cache-Control": "no-store"})
+    _demand(state)
     fresh = state.ok_at is not None and (time.monotonic() - state.ok_at) <= cfg.stale_seconds
     if not fresh:
         # Never serve stale markers as if they were current.
@@ -433,6 +563,8 @@ async def on_startup(app):
     if len(cfg.token) < 24:
         log.error("RELAY_TOKEN missing or shorter than 24 characters; /positions will refuse requests")
     app["session"] = ClientSession(timeout=ClientTimeout(total=15))
+    app["state"].wake = asyncio.Event()
+    app["booker"] = asyncio.create_task(book_loop(app))
     app["key"] = None
     if not (cfg.key_id and cfg.secret):
         log.error("PM_KEY_ID / PM_SECRET not set; not polling")
@@ -446,13 +578,14 @@ async def on_startup(app):
 
 
 async def on_cleanup(app):
-    poller = app.get("poller")
-    if poller:
-        poller.cancel()
-        try:
-            await poller
-        except asyncio.CancelledError:
-            pass
+    for name in ("poller", "booker"):
+        task = app.get(name)
+        if task:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
     await app["session"].close()
 
 
@@ -462,6 +595,7 @@ def make_app(cfg=None):
     app["state"] = State()
     app.router.add_get("/health", health)
     app.router.add_get("/positions", positions)
+    app.router.add_get("/books", books)
     app.router.add_route("OPTIONS", "/{tail:.*}", preflight)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)

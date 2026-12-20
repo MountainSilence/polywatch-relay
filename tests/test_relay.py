@@ -9,6 +9,7 @@ import asyncio
 import base64
 import os
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -132,7 +133,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         await self.up.start_server()
         env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN,
                "PM_API_BASE": str(self.up.make_url("")).rstrip("/"), "POLL_SECONDS": "0.05",
-               "GATEWAY_BASE": str(self.up.make_url("")).rstrip("/") + "/gw"}
+               "GATEWAY_BASE": str(self.up.make_url("")).rstrip("/") + "/gw",
+               "CANDIDATES_URL": str(self.up.make_url("")).rstrip("/") + "/none"}
         self.client = TestClient(TestServer(relay.make_app(relay.Config(env))))
         await self.client.start_server()
 
@@ -205,6 +207,129 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         r = await self.client.get("/positions", headers={"Authorization": f"Bearer {TOKEN}"})
         self.assertEqual(r.status, 503)
 
+
+
+class BooksTests(unittest.IsolatedAsyncioTestCase):
+    """The book mirror: public books for the scan's candidates plus held markets, polled only while the page is asking."""
+
+    async def asyncSetUp(self):
+        self.calls, self.bookcalls, self.candcalls = [], [], []
+        self.cand_ok = True
+        up = upstream_app(self.calls)
+
+        async def book(request):
+            slug = request.match_info["slug"]
+            self.bookcalls.append(slug)
+            if slug == "bad":
+                return web.json_response({"error": "x"}, status=500)
+            if slug == "limited":
+                return web.json_response({"error": "slow down"}, status=429)
+            return web.json_response({"marketData": {"state": "MARKET_STATE_OPEN", "slug": slug,
+                                                     "bids": [{"px": {"value": "0.90"}, "qty": "10"}] * 20, "offers": []}})
+
+        async def cand(request):
+            self.candcalls.append(1)
+            if not self.cand_ok:
+                return web.json_response({"error": "gone"}, status=500)
+            return web.json_response({"generated": 1, "slugs": ["c1", "c2", "bad", "one"]})
+
+        up.router.add_get("/gw/markets/{slug}/book", book)
+        up.router.add_get("/cand.json", cand)
+        self.up = TestServer(up)
+        await self.up.start_server()
+        base = str(self.up.make_url("")).rstrip("/")
+        env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN, "PM_API_BASE": base, "POLL_SECONDS": "0.05",
+               "GATEWAY_BASE": base + "/gw", "CANDIDATES_URL": base + "/cand.json", "BOOK_SECONDS": "0.05",
+               "DEMAND_SECONDS": "0.5", "CANDIDATE_SECONDS": "0.05"}
+        self.client = TestClient(TestServer(relay.make_app(relay.Config(env))))
+        await self.client.start_server()
+        self.auth = {"Authorization": f"Bearer {TOKEN}"}
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await self.up.close()
+
+    async def get_books(self, want=None):
+        for _ in range(150):
+            r = await self.client.get("/books", headers=self.auth)
+            body = await r.json()
+            if want is None or set(want) <= set(body["books"]):
+                return r, body
+            await asyncio.sleep(0.02)
+        self.fail("books never arrived: %s" % sorted(body["books"]))
+
+    async def test_idle_means_no_polling(self):
+        await asyncio.sleep(0.3)
+        self.assertEqual((self.bookcalls, self.candcalls), ([], []))
+
+    async def test_books_require_bearer(self):
+        for headers in ({}, {"Authorization": "Bearer wrong"}):
+            self.assertEqual((await self.client.get("/books", headers=headers)).status, 401)
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.bookcalls, [])          # an unauthorized request does not wake the loop
+
+    async def test_serves_candidates_and_held_books(self):
+        r, body = await self.get_books(["c1", "c2", "one", "two"])
+        self.assertNotIn("bad", body["books"])         # a failing book is simply absent
+        self.assertIn("two", body["books"])            # held market that is not a candidate
+        b = body["books"]["c1"]
+        self.assertEqual(b["d"]["marketData"]["slug"], "c1")
+        self.assertAlmostEqual(b["at"], body["asOf"], delta=5)
+        self.assertEqual(body["staleAfter"], 90)
+        self.assertEqual(r.headers["Cache-Control"], "no-store")
+
+    async def test_compressed_when_client_accepts(self):
+        await self.get_books(["c1"])
+        async with self.client.session.get(self.client.make_url("/books"), headers=dict(self.auth, **{"Accept-Encoding": "gzip"}),
+                                           auto_decompress=False) as r:
+            self.assertEqual(r.headers.get("Content-Encoding"), "gzip")
+
+    async def test_stops_polling_after_demand_ends(self):
+        await self.get_books(["c1"])
+        await asyncio.sleep(0.9)                       # demand window is 0.5 s
+        n = len(self.bookcalls)
+        await asyncio.sleep(0.4)
+        self.assertEqual(len(self.bookcalls), n)
+        await self.get_books(["c1"])                   # a new request wakes it again
+        await asyncio.sleep(0.3)
+        self.assertGreater(len(self.bookcalls), n)
+
+    async def test_candidate_list_failure_keeps_last_list(self):
+        await self.get_books(["c1"])
+        self.cand_ok = False
+        await asyncio.sleep(0.3)
+        _, body = await self.get_books(["c1", "c2"])
+        self.assertIn("c1", body["books"])
+
+    async def test_throttle_stops_the_pass_and_backs_off(self):
+        st = self.client.app["state"]
+        st.cand = ["limited", "c1", "c2", "c3", "c4"]
+        wanted, stats = await relay.refresh_books(self.client.app)
+        self.assertEqual(stats["throttled"], 1)
+        self.assertLess(stats["ok"] + stats["bad"], len(wanted) + 1)
+
+    async def test_dropped_candidates_are_forgotten(self):
+        _, body = await self.get_books(["c1"])
+        st = self.client.app["state"]
+        st.cand = ["c2"]
+        st.cand_at = time.monotonic() + 3600           # do not re-read the list in this test
+        for _ in range(100):
+            if "c1" not in st.books:
+                break
+            await asyncio.sleep(0.02)
+        self.assertNotIn("c1", st.books)
+
+    async def test_logs_carry_no_slugs(self):
+        with self.assertLogs("relay", level="INFO") as cm:
+            await self.get_books(["c1"])
+            await asyncio.sleep(0.2)
+        lines = [x for x in cm.output if "relay:books:" in x]
+        self.assertTrue(lines)
+        for line in lines:
+            for slug in ("c1", "c2", "bad", "one", "two"):
+                self.assertNotIn("'%s'" % slug, line)
+                self.assertNotIn(slug + "'", line)
+            self.assertRegex(line, r"books: wanted=\d+ ok=\d+ failed=\d+ bytes=\d+ took=[\d.]+s codes=\{[^a-z]*\}")
 
 
 class ProbeTests(unittest.TestCase):

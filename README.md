@@ -15,6 +15,8 @@ live order books. Today it only does REST polling.
   `{"asOf": <epoch s>, "positions": {"<market slug>": {"side": "YES"|"NO", "qty": <contracts>, "cost": <dollars paid or null>, "value": <dollars it is worth now (API cashValue) or null>, "title": "<market title>", "outcome": "<outcome, empty for plain Yes/No markets>"}}}`. Returns 503 if the last
   successful poll is older than `STALE_SECONDS`, so the page never shows stale markers as current.
   `balance` is the numeric fields of the account's USD entry from `GET /v1/account/balances` (e.g. buying power), or null if that call is failing or stale. Expired (settled) positions are left out; only live ones count as held.
+- `GET /books` — requires the same bearer token. Returns `{"asOf": <epoch s>, "staleAfter": <s>, "books": {"<slug>": {"at": <epoch s fetched>, "d": <the gateway book JSON as fetched>}}}`, gzip-compressed when the client accepts it. The books are public data: the scan's candidate markets (read from `CANDIDATES_URL`, the `candidates.json` the scan publishes next to the page) plus the held markets. A book that failed to fetch is absent; the page treats a book older than `staleAfter` seconds as missing and fetches that one directly.
+  **On demand only:** the relay polls books (every `BOOK_SECONDS`, 6 at a time) only while `/books` or `/positions` has been requested within `DEMAND_SECONDS`; otherwise it makes no book requests at all. A 429 from the gateway stops the pass and backs off 30 s, doubling to 300 s.
 - CORS allows only `ALLOWED_ORIGIN`.
 
 ## Configuration (environment variables; set in Railway, never in the repo)
@@ -29,11 +31,17 @@ live order books. Today it only does REST polling.
 | `POLL_SECONDS` | no | Default 20 |
 | `STALE_SECONDS` | no | Default 300 |
 | `GATEWAY_BASE` | no | Default `https://gateway.polymarket.us/v1`; the public API used once per held market (cached) to get its outcome name, since the position metadata only has the shared question and a Yes/No flag |
+| `CANDIDATES_URL` | no | Default `https://mountainsilence.github.io/polywatch/candidates.json` (public; slugs only) |
+| `BOOK_SECONDS` | no | Default 30: book refresh interval while the page is asking |
+| `DEMAND_SECONDS` | no | Default 120: keep refreshing this long after the last request |
+| `CANDIDATE_SECONDS` | no | Default 60: re-read the candidate list at most this often |
+| `BOOK_STALE_SECONDS` | no | Default 90: sent to the page as `staleAfter` |
+| `BOOK_WORKERS` / `BOOKS_MAX` | no | Defaults 6 / 600 |
 | `PORT` | no | Railway sets this |
 
 ## Privacy rules
 
-Logs contain only counts, status codes and field names (never market slugs or sizes). No access log.
+Logs contain only counts, status codes, byte totals, timings and field names (never market slugs or sizes). No access log.
 
 ## Signing (unverified against the live API until the first deploy)
 
