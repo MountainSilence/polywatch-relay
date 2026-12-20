@@ -73,8 +73,8 @@ class ParseTests(unittest.TestCase):
                   "marketMetadata": {"title": "Fed holds rates in January", "outcome": "Yes"}},
         }}
         out = relay.parse_positions(payload)[0]
-        self.assertEqual(out["x"], {"side": "NO", "qty": 20.0, "cost": 6.5, "name": "Top Movie: Movie A"})
-        self.assertEqual(out["y"]["name"], "Fed holds rates in January")
+        self.assertEqual(out["x"], {"side": "NO", "qty": 20.0, "cost": 6.5, "title": "Top Movie", "outcome": "Movie A"})
+        self.assertEqual((out["y"]["title"], out["y"]["outcome"]), ("Fed holds rates in January", ""))
         self.assertEqual(out["y"]["cost"], 4.1)
 
     def test_missing_positions_raises(self):
