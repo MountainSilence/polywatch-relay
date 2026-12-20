@@ -7,6 +7,7 @@ public key; it cannot prove the real API accepts it (that is the live shape chec
 
 import asyncio
 import base64
+from datetime import datetime, timezone
 import json
 import os
 import sys
@@ -95,6 +96,15 @@ class BalanceTests(unittest.TestCase):
 
 
 class OutcomeTests(unittest.TestCase):
+    def test_market_end_takes_the_earlier_of_enddate_and_the_deadline_in_the_slug_or_title(self):
+        ep = lambda *a: int(datetime(*a, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(relay.market_end({"endDate": "2026-12-21T05:00:00Z"}), ep(2026, 12, 21, 5))
+        self.assertEqual(relay.market_end({"endDate": "2027-01-05T04:00:00Z", "slug": "rotc-t-dune3-2026-12-21-gte78"}), ep(2026, 12, 22, 4, 59))   # padded endDate loses to the slug's date, 11:59 PM Eastern
+        self.assertEqual(relay.market_end({"endDate": "2027-09-01T00:00:00Z", "title": "Done by June 30, 2027?"}), ep(2027, 7, 1, 3, 59))        # summer: UTC-4
+        self.assertEqual(relay.market_end({"endDate": "2026-12-21", "slug": "x-2026-12-31"}), ep(2026, 12, 21, 23, 59, 59))                    # endDate earlier than the slug's date wins
+        self.assertIsNone(relay.market_end({"slug": "plain-market"}))
+        self.assertIsNone(relay.market_end({"endDate": "garbage"}))
+
     def test_pick_outcome_matches_scan_rule(self):
         q = "UFC Lightweight Champion on Dec 31, 2026"
         self.assertEqual(relay.pick_outcome({"title": "Justin Gaethje"}, q), "Justin Gaethje")
@@ -115,7 +125,7 @@ def upstream_app(calls):
         return web.json_response({"positions": {"one": {"netPositionDecimal": "5"}}, "nextCursor": "p2"})
     async def market(request):
         if request.match_info["slug"] == "one":
-            return web.json_response({"market": {"title": "Connor Closs", "question": "The Voice Winner"}})
+            return web.json_response({"market": {"title": "Connor Closs", "question": "The Voice Winner", "endDate": "2026-12-21T05:00:00Z"}})
         return web.json_response({"error": "nope"}, status=404)
     async def balances(request):
         return web.json_response({"balances": [{"currency": "USD", "buyingPower": "123.4500", "currentBalance": "150.0000",
@@ -168,6 +178,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((body["positions"]["one"]["title"], body["positions"]["one"]["outcome"]),
                          ("The Voice Winner", "Connor Closs"))
         self.assertEqual(body["positions"]["two"]["outcome"], "")   # lookup failed: keeps the metadata fallback
+        self.assertEqual(body["positions"]["one"]["end"], int(datetime(2026, 12, 21, 5, tzinfo=timezone.utc).timestamp()))
+        self.assertNotIn("end", body["positions"]["two"])           # no market record, no end time
 
     async def test_balance_served_with_positions(self):
         body = await (await self.wait_fresh()).json()

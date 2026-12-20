@@ -17,6 +17,7 @@ import re
 import statistics
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from decimal import Decimal, InvalidOperation
 
@@ -152,7 +153,7 @@ class State:
         self.shape = None            # field names seen, to log only on change
         self.summary = None          # count summary, to log only on change
         self.probe = None            # type diagnostic, to log only on change
-        self.names = {}              # slug -> (title, outcome), from the public market record; never changes, cached
+        self.names = {}              # slug -> (title, outcome, end epoch|None), from the public market record; never changes, cached
         self.name_miss = {}          # slug -> monotonic time of a failed lookup (retried after NAME_RETRY_SECONDS)
         self.names_log = None        # name-lookup counts, to log only on change
         self.balance = None          # {field: dollars} for the USD entry of /v1/account/balances
@@ -285,8 +286,56 @@ def pick_outcome(market, question):
     return ""
 
 
+MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+
+
+def _parse_dt(v):
+    if not v:
+        return None
+    try:
+        s = str(v).strip()
+        if len(s) == 10:
+            s += "T23:59:59+00:00"
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def own_deadline(m):
+    """The deadline written in the market's own title or slug (e.g. 'June 30, 2027', '...-2026-12-31'): 11:59 PM Eastern
+    that day, or None. Same idea as the scan's own_deadline (the market's endDate is often padded weeks past it).
+    Eastern is approximated as UTC-4 from April to October and UTC-5 otherwise; it only has to be right to the day."""
+    for t in (m.get("titleShort"), m.get("title")):
+        r = re.search(r"\b([A-Za-z]{3,9})\.? (\d{1,2}),? (20\d\d)\b", t or "")
+        if r and r.group(1).lower()[:3] in MONTHS:
+            y, mo, d = int(r.group(3)), MONTHS[r.group(1).lower()[:3]], int(r.group(2))
+            break
+    else:
+        sl = m.get("slug") or ""
+        r = re.search(r"-(\d{2})-(\d{2})-(20\d\d)$", sl)
+        if r:
+            mo, d, y = int(r.group(1)), int(r.group(2)), int(r.group(3))
+        else:
+            r = re.search(r"-(20\d\d)-(\d{2})-(\d{2})(?:-[a-z0-9]+)?$", sl)
+            if not r:
+                return None
+            y, mo, d = int(r.group(1)), int(r.group(2)), int(r.group(3))
+    try:
+        end = datetime(y, mo, d, 23, 59, tzinfo=timezone(timedelta(hours=-4 if 4 <= mo <= 10 else -5)))
+    except ValueError:
+        return None
+    return end
+
+
+def market_end(m):
+    """Epoch seconds when the market ends: the earlier of its endDate and the deadline in its own title/slug; None if unknown."""
+    ends = [d for d in (_parse_dt(m.get("endDate")), own_deadline(m)) if d]
+    return int(min(ends).timestamp()) if ends else None
+
+
 async def lookup_name(cfg, session, slug):
-    """(title, outcome) from the public market record, or None. The position metadata's own title is the shared
+    """(title, outcome, end epoch or None) from the public market record, or None. The position metadata's own title is the shared
     question and its outcome is just Yes/No, so the real outcome (e.g. a candidate's name) has to come from here."""
     url = f"{cfg.gateway_base}/market/slug/{quote(slug, safe='')}"
     async with session.get(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}) as r:
@@ -299,7 +348,7 @@ async def lookup_name(cfg, session, slug):
     title = str(m.get("question") or m.get("title") or "").strip()
     if not title:
         return None
-    return title, pick_outcome(m, title)
+    return title, pick_outcome(m, title), market_end(m)
 
 
 async def resolve_names(app, slugs):
@@ -366,7 +415,9 @@ async def poll_loop(app):
             await resolve_names(app, list(positions))
             for slug, p in positions.items():
                 if slug in state.names:
-                    p["title"], p["outcome"] = state.names[slug]
+                    p["title"], p["outcome"], end = state.names[slug]
+                    if end:
+                        p["end"] = end
             state.positions = positions
             try:  # cash is separate: a failure here must not take the positions down
                 bal = await fetch_balances(cfg, key, session)
