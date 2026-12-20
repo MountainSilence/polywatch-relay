@@ -7,6 +7,7 @@ public key; it cannot prove the real API accepts it (that is the live shape chec
 
 import asyncio
 import base64
+import json
 import os
 import sys
 import time
@@ -240,7 +241,7 @@ class BooksTests(unittest.IsolatedAsyncioTestCase):
         base = str(self.up.make_url("")).rstrip("/")
         env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN, "PM_API_BASE": base, "POLL_SECONDS": "0.05",
                "GATEWAY_BASE": base + "/gw", "CANDIDATES_URL": base + "/cand.json", "BOOK_SECONDS": "0.05",
-               "DEMAND_SECONDS": "0.5", "CANDIDATE_SECONDS": "0.05"}
+               "DEMAND_SECONDS": "0.5", "CANDIDATE_SECONDS": "0.05", "WS_BOOKS": "0"}
         self.client = TestClient(TestServer(relay.make_app(relay.Config(env))))
         await self.client.start_server()
         self.auth = {"Authorization": f"Bearer {TOKEN}"}
@@ -376,7 +377,7 @@ class WsProbeTests(unittest.IsolatedAsyncioTestCase):
         await server.start_server()
         base = str(server.make_url("")).rstrip("/")
         env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN, "PM_API_BASE": base, "POLL_SECONDS": "5",
-               "GATEWAY_BASE": base + "/gw", "CANDIDATES_URL": base + "/cand.json", "WS_PROBE_DELAY": "0", "WS_PROBE_SECONDS": "0.6"}
+               "GATEWAY_BASE": base + "/gw", "CANDIDATES_URL": base + "/cand.json", "WS_PROBE": "1", "WS_BOOKS": "0", "WS_PROBE_DELAY": "0", "WS_PROBE_SECONDS": "0.6"}
         try:
             with self.assertLogs("relay", level="INFO") as cm:
                 client = TestClient(TestServer(relay.make_app(relay.Config(env))))
@@ -412,6 +413,213 @@ class WsProbeTests(unittest.IsolatedAsyncioTestCase):
     async def test_refused_handshake_is_reported_with_its_status(self):
         text = await self.run_probe(refuse=True)
         self.assertIn("handshake refused with status 401", text)
+
+
+class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
+    """Books fed by the markets stream: REST seed, live updates, REST fallback, reconnects, reconcile."""
+
+    PX = staticmethod(lambda v: {"value": v, "currency": "USD"})
+
+    def book(self, bid="0.90", ask="0.92", slug=None):
+        px = self.PX
+        md = {"state": "MARKET_STATE_OPEN", "bids": [{"px": px(bid), "qty": "10"}], "offers": [{"px": px(ask), "qty": "7"}],
+              "stats": {"sharesTraded": "5", "openInterest": "9"}}
+        if slug:
+            md["marketSlug"] = slug
+        return md
+
+    async def start(self, cands=("c1", "c2", "c3"), refuse=False, close_after_subscribe=False, **extra):
+        self.rest = {}              # slug -> (bid, ask) served by the REST book route
+        self.rest_calls, self.handshakes, self.subs, self.sockets = [], 0, [], []
+        self.cands = list(cands)
+        up = upstream_app([])
+
+        async def ws_markets(request):
+            h = request.headers
+            PUB.verify(base64.b64decode(h["X-PM-Signature"]), f'{h["X-PM-Timestamp"]}GET{request.path}'.encode())
+            self.handshakes += 1
+            if refuse:
+                return web.Response(status=404)
+            ws = web.WebSocketResponse()
+            await ws.prepare(request)
+            self.sockets.append(ws)
+            async for m in ws:
+                if m.type == web.WSMsgType.TEXT:
+                    self.subs.append(json.loads(m.data)["subscribe"])
+                    if close_after_subscribe and self.handshakes == 1:
+                        await ws.close()
+            return ws
+
+        async def rest_book(request):
+            slug = request.match_info["slug"]
+            self.rest_calls.append(slug)
+            bid, ask = self.rest.get(slug, ("0.90", "0.92"))
+            return web.json_response({"marketData": self.book(bid, ask)})
+
+        async def cand(request):
+            return web.json_response({"slugs": self.cands})
+
+        up.router.add_get("/v1/ws/markets", ws_markets)
+        up.router.add_get("/gw/markets/{slug}/book", rest_book)
+        up.router.add_get("/cand.json", cand)
+        self.up = TestServer(up)
+        await self.up.start_server()
+        base = str(self.up.make_url("")).rstrip("/")
+        env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN, "PM_API_BASE": base, "POLL_SECONDS": "5",
+               "GATEWAY_BASE": base + "/gw", "CANDIDATES_URL": base + "/cand.json", "BOOK_SECONDS": "0.1",
+               "DEMAND_SECONDS": "1.5", "CANDIDATE_SECONDS": "0.05", "WS_BACKOFF_SECONDS": "0.05", "RECONCILE_SECONDS": "3600"}
+        env.update(extra)
+        self.client = TestClient(TestServer(relay.make_app(relay.Config(env))))
+        await self.client.start_server()
+        self.auth = {"Authorization": f"Bearer {TOKEN}"}
+        self.state = self.client.app["state"]
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        await self.up.close()
+
+    async def books(self, want=(), until=lambda b: True, tries=200):
+        for _ in range(tries):
+            body = await (await self.client.get("/books", headers=self.auth)).json()
+            if set(want) <= set(body["books"]) and until(body):
+                return body
+            await asyncio.sleep(0.02)
+        self.fail("books never matched: %s" % sorted(body["books"]))
+
+    async def push(self, slug, bid, ask="0.92"):
+        for ws in self.sockets:
+            await ws.send_json({"marketData": self.book(bid, ask, slug), "requestId": "x", "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"})
+
+    def bid_of(self, body, slug):
+        return body["books"][slug]["d"]["marketData"]["bids"][0]["px"]["value"]
+
+    async def test_connects_on_demand_subscribes_seeds_and_stops_polling(self):
+        await self.start()
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.handshakes, 0)                       # nobody asked: no connection
+        await self.books(["c1", "c2", "c3", "one", "two"])
+        self.assertEqual(self.handshakes, 1)
+        wanted = {s for sub in self.subs for s in sub["marketSlugs"]}
+        self.assertEqual(wanted, {"c1", "c2", "c3", "one", "two"})
+        self.assertTrue(all(s["subscriptionType"] == "SUBSCRIPTION_TYPE_MARKET_DATA" for s in self.subs))
+        n = len(self.rest_calls)
+        await self.books(["c1"])
+        await asyncio.sleep(0.5)
+        self.assertEqual(len(self.rest_calls), n)                  # the stream feeds the books: no REST polling now
+        self.assertEqual(self.state.stream_state, "ok")
+
+    async def test_subscriptions_are_chunked_at_100(self):
+        await self.start(cands=["m%d" % i for i in range(150)])
+        await self.books(["m0", "m149"])
+        sizes = sorted(len(s["marketSlugs"]) for s in self.subs)
+        self.assertEqual(sizes, [52, 100])                         # 150 candidates + 2 held markets
+        self.assertEqual(len({s["requestId"] for s in self.subs}), 2)
+
+    async def test_stream_message_replaces_book_and_quiet_books_stay_current(self):
+        await self.start()
+        body = await self.books(["c1", "c2"])
+        self.assertEqual(self.bid_of(body, "c1"), "0.90")
+        await self.push("c1", "0.85")
+        body = await self.books(["c1"], until=lambda b: self.bid_of(b, "c1") == "0.85")
+        self.assertEqual(self.bid_of(body, "c1"), "0.85")
+        await asyncio.sleep(1.1)                                   # c2 has had no message for a while
+        body = await self.books(["c2"])
+        self.assertLess(self.state.books["c2"][0], time.time() - 1.0)
+        self.assertGreaterEqual(body["books"]["c2"]["at"], body["asOf"] - 1)   # but its book is current while the stream is up
+
+    async def test_message_for_unsubscribed_market_is_ignored(self):
+        await self.start()
+        await self.books(["c1"])
+        await self.push("zzz", "0.50")
+        await asyncio.sleep(0.2)
+        self.assertNotIn("zzz", self.state.books)
+
+    async def test_refused_stream_falls_back_to_rest_polling(self):
+        await self.start(refuse=True)
+        await self.books(["c1", "c2"])
+        n = len(self.rest_calls)
+        await asyncio.sleep(0.5)
+        self.assertGreater(len(self.rest_calls), n)                # polling continues
+        self.assertGreaterEqual(self.handshakes, 2)                # and the stream is retried with backoff
+        self.assertNotEqual(self.state.stream_state, "ok")
+
+    async def test_reconnects_after_the_server_closes(self):
+        await self.start(close_after_subscribe=True)
+        await self.books(["c1"])
+        for _ in range(200):
+            if self.handshakes >= 2 and self.state.stream_state == "ok":
+                break
+            await asyncio.sleep(0.02)
+        self.assertGreaterEqual(self.handshakes, 2)
+        self.assertEqual(self.state.stream_state, "ok")
+
+    async def test_stream_closes_when_demand_ends(self):
+        await self.start(DEMAND_SECONDS="0.4")
+        await self.books(["c1"])
+        await asyncio.sleep(1.0)
+        self.assertEqual(self.state.stream_state, "off")
+        self.assertTrue(all(ws.closed for ws in self.sockets))
+        await self.books(["c1"])                                   # a new request brings it back
+        for _ in range(100):
+            if self.handshakes == 2:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(self.handshakes, 2)
+
+    async def test_new_candidates_are_subscribed_while_connected(self):
+        await self.start()
+        await self.books(["c1"])
+        self.cands.append("late")
+        self.state.cand_at = None                                  # let the next pass re-read the list
+        await self.books(["late"])
+        self.assertIn("late", [s for sub in self.subs for s in sub["marketSlugs"]])
+        self.assertEqual(self.handshakes, 1)                       # same connection
+
+    async def test_rest_seed_never_overwrites_a_newer_stream_book(self):
+        await self.start()
+        await self.books(["c1"])
+        self.state.books["c1"] = (time.time() + 60, json.dumps({"marketData": self.book("0.11")}))
+        await relay.refresh_books(self.client.app)
+        self.assertEqual(json.loads(self.state.books["c1"][1])["marketData"]["bids"][0]["px"]["value"], "0.11")
+
+    async def test_reconcile_replaces_only_books_the_stream_has_missed(self):
+        await self.start()
+        await self.books(["c1", "c2", "c3"])
+        old = json.dumps({"marketData": self.book("0.50")})
+        self.state.books["c1"] = (time.time() - 120, old)          # silent for 2 min and different from REST: missed updates
+        self.state.books["c2"] = (time.time() - 5, old)            # different but touched 5 s ago: REST may just be cached
+        with self.assertLogs("relay", level="INFO") as cm:
+            await relay.reconcile(self.client.app)
+        body = await self.books(["c1", "c2", "c3"])
+        self.assertEqual(self.bid_of(body, "c1"), "0.90")          # replaced from REST
+        self.assertEqual(self.bid_of(body, "c2"), "0.50")          # left alone
+        text = "\n".join(cm.output)
+        self.assertIn("compared=5 identical=3 replaced=1 differing_but_recent=1 failed=0", text)
+
+    async def test_dropped_candidates_leave_memory_and_responses(self):
+        await self.start()
+        await self.books(["c1", "c3"])
+        self.cands.remove("c3")
+        self.state.cand_at = None
+        for _ in range(100):
+            if "c3" not in self.state.books:
+                break
+            await asyncio.sleep(0.03)
+        self.assertNotIn("c3", self.state.books)
+        await self.push("c3", "0.40")                              # still subscribed on the wire, but ignored
+        await asyncio.sleep(0.2)
+        self.assertNotIn("c3", (await self.books(["c1"]))["books"])
+
+    async def test_logs_carry_no_slugs(self):
+        with self.assertLogs("relay", level="INFO") as cm:
+            await self.start(close_after_subscribe=True)
+            await self.books(["c1"])
+            await asyncio.sleep(0.4)
+        lines = [x for x in cm.output if "relay:stream" in x]
+        self.assertTrue(lines)
+        for line in lines:
+            for slug in ("c1", "c2", "c3", "one", "two"):
+                self.assertNotRegex(line, r"\b%s\b" % slug)
 
 
 class ProbeTests(unittest.TestCase):

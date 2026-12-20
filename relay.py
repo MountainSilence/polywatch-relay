@@ -131,7 +131,10 @@ class Config:
         self.book_stale_seconds = float(env.get("BOOK_STALE_SECONDS", "90"))  # a book older than this is not trusted by the page
         self.book_workers = int(env.get("BOOK_WORKERS", "6"))
         self.books_max = int(env.get("BOOKS_MAX", "600"))
-        self.ws_probe = env.get("WS_PROBE", "1").strip() != "0"            # one read-only look at the markets stream per start
+        self.ws_probe = env.get("WS_PROBE", "0").strip() == "1"            # one read-only look at the markets stream per start (it has done its job; off by default)
+        self.ws_books = env.get("WS_BOOKS", "1").strip() != "0"            # keep books from the markets stream (REST polling is the fallback)
+        self.ws_backoff = float(env.get("WS_BACKOFF_SECONDS", "2"))        # first reconnect delay; doubles to 60 s
+        self.reconcile_seconds = float(env.get("RECONCILE_SECONDS", "300"))  # how often the stream's books are checked against REST
         self.ws_probe_delay = float(env.get("WS_PROBE_DELAY", "30"))
         self.ws_probe_seconds = float(env.get("WS_PROBE_SECONDS", "90"))
         self.port = int(env.get("PORT", "8080"))
@@ -158,6 +161,15 @@ class State:
         self.demand_at = None        # monotonic time of the last /positions or /books request
         self.wake = None             # asyncio.Event set by a request so the book loop starts at once
         self.book_log = None         # last candidate-read problem, to log only on change
+        self.stream_state = "off"    # off | starting | ok | backoff  (the markets WebSocket that feeds the books)
+        self.stream_task = None
+        self.stream_failures = 0
+        self.stream_backoff_until = 0.0
+        self.wanted = set()          # candidates + held markets right now; stream messages for others are dropped
+        self.subscribed = set()      # slugs subscribed on the current connection (a book here is current while the stream is ok)
+        self.sub_counter = 0
+        self.reconcile_at = None
+        self.stream_kinds = set()    # non-book message kinds seen (field names only), to log each once
 
 
 def _title_outcome(meta):
@@ -428,12 +440,13 @@ async def fetch_book(cfg, session, slug):
     return 200, text
 
 
-async def refresh_books(app):
-    """One pass over candidates + held markets, a few at a time. Returns (ok, failed, throttled, bytes)."""
+async def refresh_books(app, only=None):
+    """One pass over candidates + held markets (or just `only`), a few at a time. Returns (wanted, stats)."""
     cfg, state, session = app["cfg"], app["state"], app["session"]
     wanted = list(dict.fromkeys(state.cand + list(state.positions)))[: cfg.books_max]
     stats = {"ok": 0, "bad": 0, "throttled": 0, "bytes": 0, "codes": {}}
-    queue = list(wanted)
+    queue = list(wanted if only is None else only)
+    t_start = time.time()
 
     async def worker():
         while queue and not stats["throttled"]:
@@ -446,7 +459,9 @@ async def refresh_books(app):
                 status, text = type(e).__name__, None
             stats["codes"][status] = stats["codes"].get(status, 0) + 1
             if text is not None:
-                state.books[slug] = (time.time(), text)
+                cur = state.books.get(slug)
+                if cur is None or cur[0] <= t_start:     # a stream message that arrived meanwhile is newer than this copy
+                    state.books[slug] = (time.time(), text)
                 stats["ok"] += 1
                 stats["bytes"] += len(text)
             else:
@@ -455,9 +470,148 @@ async def refresh_books(app):
                     stats["throttled"] = 1
 
     await asyncio.gather(*(worker() for _ in range(max(1, cfg.book_workers))))
-    for slug in [k for k in state.books if k not in set(wanted)]:
-        del state.books[slug]   # no longer a candidate or held
+    if only is None:
+        for slug in [k for k in state.books if k not in set(wanted)]:
+            del state.books[slug]   # no longer a candidate or held
     return wanted, stats
+
+
+def _wanted(app):
+    cfg, state = app["cfg"], app["state"]
+    return list(dict.fromkeys(state.cand + list(state.positions)))[: cfg.books_max]
+
+
+async def _subscribe_new(app, ws):
+    """Subscribe (full books, at most 100 markets per message) to every wanted market not yet subscribed."""
+    state = app["state"]
+    wanted = _wanted(app)
+    state.wanted = set(wanted)
+    for k in [k for k in state.books if k not in state.wanted]:
+        del state.books[k]                 # dropped candidates stay subscribed (no unsubscribe) but are no longer kept or served
+    new = [x for x in wanted if x not in state.subscribed]
+    for i in range(0, len(new), 100):
+        chunk = new[i:i + 100]
+        state.sub_counter += 1
+        await ws.send_json({"subscribe": {"requestId": f"books-{state.sub_counter}",
+                                          "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA", "marketSlugs": chunk}})
+        state.subscribed.update(chunk)
+    return new
+
+
+def _on_stream_message(app, data):
+    state = app["state"]
+    try:
+        msg = json.loads(data)
+    except ValueError:
+        return
+    md = msg.get("marketData") if isinstance(msg, dict) else None
+    if isinstance(md, dict):
+        slug = md.get("marketSlug")
+        if slug in state.subscribed and slug in state.wanted:
+            # every message is a complete book (verified by the probe), so the stored book is simply replaced
+            state.books[slug] = (time.time(), json.dumps({"marketData": md}, separators=(",", ":")))
+        return
+    kind = "+".join(sorted(msg)) if isinstance(msg, dict) else type(msg).__name__
+    if kind not in state.stream_kinds and "heartbeat" not in kind:
+        state.stream_kinds.add(kind)
+        log.info("stream: message kind with fields %s", kind)
+
+
+async def stream_run(app):
+    """One connection to the markets stream: subscribe, seed every book from REST, then apply updates as they arrive."""
+    cfg, state, key = app["cfg"], app["state"], app["key"]
+    url = cfg.api_base.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/v1/ws/markets"
+    state.stream_state, state.subscribed = "starting", set()
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=15)) as ws_session, \
+                ws_session.ws_connect(url, headers=sign_headers(cfg.key_id, key, "GET", "/v1/ws/markets"), heartbeat=20) as ws:
+            await _subscribe_new(app, ws)
+            await refresh_books(app)          # books exist at once; stream messages then keep them current
+            state.stream_state, state.stream_failures, state.reconcile_at = "ok", 0, time.monotonic()
+            log.info("stream: connected, subscribed=%d", len(state.subscribed))
+            while True:
+                try:
+                    msg = await ws.receive(timeout=cfg.book_seconds)
+                except asyncio.TimeoutError:
+                    new = await _subscribe_new(app, ws)    # pick up newly published candidates and newly held markets
+                    if new:
+                        await refresh_books(app, only=new)  # a quiet market may not send anything for a long time: seed it
+                    continue
+                if msg.type == WSMsgType.TEXT:
+                    _on_stream_message(app, msg.data)
+                elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
+                    log.warning("stream: closed by server (code %s)", ws.close_code)
+                    break
+    except asyncio.CancelledError:
+        raise
+    except WSServerHandshakeError as e:
+        log.warning("stream: handshake refused with status %s", e.status)
+    except Exception as e:
+        log.warning("stream: failed: %s", type(e).__name__)
+    finally:
+        state.stream_failures += 1
+        state.stream_backoff_until = time.monotonic() + min(cfg.ws_backoff * 2 ** (state.stream_failures - 1), 60.0)
+        state.stream_state, state.subscribed = "backoff", set()
+
+
+def ensure_stream(app):
+    cfg, state = app["cfg"], app["state"]
+    task = state.stream_task
+    if (task is None or task.done()) and time.monotonic() >= state.stream_backoff_until:
+        state.stream_state = "starting"
+        state.stream_task = asyncio.create_task(stream_run(app))
+
+
+async def stop_stream(app):
+    state = app["state"]
+    task = state.stream_task
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    state.stream_task, state.stream_state = None, "off"
+    state.subscribed, state.stream_failures, state.stream_backoff_until = set(), 0, 0.0
+
+
+async def reconcile(app):
+    """Compare the streamed books with fresh REST copies. A mismatch on a book the stream has not touched for 45 s
+    (longer than the edge cache) means missed updates: take the REST copy. Counts only in the log."""
+    cfg, state, session = app["cfg"], app["state"], app["session"]
+    slugs = [x for x in state.subscribed if x in state.books]
+    stats = {"same": 0, "replaced": 0, "recent": 0, "failed": 0}
+    queue = list(slugs)
+
+    async def worker():
+        while queue:
+            slug = queue.pop()
+            if slug not in state.books:
+                continue
+            at, stored = state.books[slug]
+            try:
+                status, text = await fetch_book(cfg, session, slug)
+                if text is None:
+                    raise ValueError(status)
+                rest = json.loads(text)
+                same = _book_sig(rest.get("marketData", rest)) == _book_sig(json.loads(stored).get("marketData", {}))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                stats["failed"] += 1
+                continue
+            if same:
+                stats["same"] += 1
+            elif time.time() - at > 45 and state.books.get(slug, (None,))[0] == at:
+                state.books[slug] = (time.time(), text)
+                stats["replaced"] += 1
+            else:
+                stats["recent"] += 1
+
+    await asyncio.gather(*(worker() for _ in range(max(1, cfg.book_workers))))
+    state.reconcile_at = time.monotonic()
+    log.info("stream reconcile: compared=%d identical=%d replaced=%d differing_but_recent=%d failed=%d",
+             len(slugs), stats["same"], stats["replaced"], stats["recent"], stats["failed"])
 
 
 async def book_loop(app):
@@ -466,17 +620,25 @@ async def book_loop(app):
     while True:
         active = state.demand_at is not None and time.monotonic() - state.demand_at <= cfg.demand_seconds
         if not active:
-            state.wake.clear()          # nobody is looking: no polling at all until a request arrives
+            await stop_stream(app)      # nobody is looking: no stream and no polling until a request arrives
+            state.wake.clear()
             await state.wake.wait()
             continue
         started = time.monotonic()
         try:
             await read_candidates(app)
-            wanted, st = await refresh_books(app)
-            log.info("books: wanted=%d ok=%d failed=%d bytes=%d took=%.1fs codes=%s%s",
-                     len(wanted), st["ok"], st["bad"], st["bytes"], time.monotonic() - started, dict(st["codes"]),
-                     " THROTTLED" if st["throttled"] else "")
-            backoff = min(max(backoff * 2, 30.0), 300.0) if st["throttled"] else 0.0
+            if cfg.ws_books and app.get("key") is not None:
+                ensure_stream(app)
+            if state.stream_state in ("starting", "ok"):
+                # the stream feeds the books; the loop only double-checks them against REST now and then
+                if state.stream_state == "ok" and time.monotonic() - (state.reconcile_at or 0) >= cfg.reconcile_seconds:
+                    await reconcile(app)
+            else:
+                wanted, st = await refresh_books(app)    # no stream (off, refused, reconnecting): poll REST
+                log.info("books: wanted=%d ok=%d failed=%d bytes=%d took=%.1fs codes=%s%s",
+                         len(wanted), st["ok"], st["bad"], st["bytes"], time.monotonic() - started, dict(st["codes"]),
+                         " THROTTLED" if st["throttled"] else "")
+                backoff = min(max(backoff * 2, 30.0), 300.0) if st["throttled"] else 0.0
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -721,7 +883,9 @@ async def books(request):
         return web.json_response({"error": "unauthorized"}, status=401, headers={"Cache-Control": "no-store"})
     _demand(state)
     now = int(time.time())
-    parts = ['"%s":{"at":%d,"d":%s}' % (json.dumps(k)[1:-1], int(at), text) for k, (at, text) in state.books.items()]
+    live = state.stream_state == "ok"   # a quiet market's last message may be old, but its book is current while the stream is up
+    parts = ['"%s":{"at":%d,"d":%s}' % (json.dumps(k)[1:-1], int(now if live and k in state.subscribed else at), text)
+             for k, (at, text) in state.books.items()]
     body = '{"asOf":%d,"staleAfter":%d,"books":{%s}}' % (now, int(cfg.book_stale_seconds), ",".join(parts))
     resp = web.Response(text=body, content_type="application/json", headers={"Cache-Control": "no-store"})
     resp.enable_compression()
@@ -770,6 +934,7 @@ async def on_startup(app):
 
 
 async def on_cleanup(app):
+    await stop_stream(app)
     for name in ("poller", "booker", "wsprobe"):
         task = app.get(name)
         if task:
