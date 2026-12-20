@@ -454,7 +454,7 @@ class WsProbeTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
-    """Books fed by the markets stream: REST seed, live updates, REST fallback, reconnects, reconcile."""
+    """Books fed by the markets stream: the book each subscription answers with, live updates, REST fallback, reconnects, reconcile."""
 
     PX = staticmethod(lambda v: {"value": v, "currency": "USD"})
 
@@ -484,7 +484,12 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
             self.sockets.append(ws)
             async for m in ws:
                 if m.type == web.WSMsgType.TEXT:
-                    self.subs.append(json.loads(m.data)["subscribe"])
+                    sub = json.loads(m.data)["subscribe"]
+                    self.subs.append(sub)
+                    for slug in sub["marketSlugs"]:                # like the real stream: subscribing answers with a full book per market
+                        bid, ask = self.rest.get(slug, ("0.90", "0.92"))
+                        await ws.send_json({"marketData": self.book(bid, ask, slug), "requestId": sub["requestId"],
+                                            "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"})
                     if close_after_subscribe and self.handshakes == 1:
                         await ws.close()
             return ws
@@ -538,7 +543,7 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
     def bid_of(self, body, slug):
         return body["books"][slug]["d"]["marketData"]["bids"][0]["px"]["value"]
 
-    async def test_connects_on_demand_subscribes_seeds_and_stops_polling(self):
+    async def test_connects_on_demand_subscribes_and_stops_polling(self):
         await self.start()
         await asyncio.sleep(0.3)
         self.assertEqual(self.handshakes, 0)                       # nobody asked: no connection
@@ -625,7 +630,7 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("late", [s for sub in self.subs for s in sub["marketSlugs"]])
         self.assertEqual(self.handshakes, 1)                       # same connection
 
-    async def test_rest_seed_never_overwrites_a_newer_stream_book(self):
+    async def test_rest_refresh_never_overwrites_a_newer_stream_book(self):
         await self.start()
         await self.books(["c1"])
         self.state.books["c1"] = (time.time() + 60, json.dumps({"marketData": self.book("0.11")}))
@@ -660,25 +665,14 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.2)
         self.assertNotIn("c3", (await self.books(["c1"]))["books"])
 
-    async def test_throttled_seed_stops_cools_down_and_the_stream_fills_the_rest(self):
-        await self.start(throttle_after=1)
-        for _ in range(100):
-            await self.client.get("/books", headers=self.auth)                  # the page asking keeps the relay working
-            if self.state.rest_cool_until > time.monotonic():
-                break
-            await asyncio.sleep(0.02)
-        self.assertGreater(self.state.rest_cool_until, time.monotonic())       # a 429 started the cool-down
-        await asyncio.sleep(0.4)
-        await self.client.get("/books", headers=self.auth)
-        n = len(self.rest_calls)
-        for _ in range(10):
-            await self.client.get("/books", headers=self.auth)
-            await asyncio.sleep(0.06)
-        self.assertEqual(len(self.rest_calls), n)                              # and nothing more is requested meanwhile
-        for slug in ("c1", "c2", "c3", "one", "two"):
-            await self.push(slug, "0.77")
-        body = await self.books(["c1", "c2", "c3", "one", "two"], until=lambda b: all(self.bid_of(b, s) == "0.77" for s in b["books"]))
+    async def test_stream_fills_every_book_with_no_rest_requests_even_when_rest_is_throttled(self):
+        await self.start(throttle_after=0)                                     # every REST book request would get a 429
+        body = await self.books(["c1", "c2", "c3", "one", "two"])
+        self.assertEqual(self.rest_calls, [])                                  # the stream alone filled them
         self.assertEqual(self.state.stream_state, "ok")
+        await self.push("c1", "0.77")
+        body = await self.books(["c1"], until=lambda b: self.bid_of(b, "c1") == "0.77")
+        self.assertEqual(self.rest_calls, [])
 
     async def test_stats_line_counts_messages_without_slugs(self):
         with self.assertLogs("relay", level="INFO") as cm:
@@ -690,7 +684,7 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.6)
         lines = [x for x in cm.output if "stream stats:" in x]
         self.assertTrue(lines)
-        self.assertRegex(lines[-1], r"msgs=2 \(\+\d+\) distinct=2 subscribed=5 books=5 wanted=5 cap=600")
+        self.assertRegex(lines[-1], r"msgs=7 \(\+\d+\) distinct=5 subscribed=5 books=5 wanted=5 cap=600")
         for line in lines:
             for slug in ("c1", "c2", "c3", "one", "two"):
                 self.assertNotRegex(line, r"\b%s\b" % slug)

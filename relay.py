@@ -181,9 +181,7 @@ class State:
         self.reconcile_at = None
         self.reconcile_cursor = 0
         self.rest_next = 0.0         # pacer: earliest time (monotonic) the next REST book request may start
-        self.rest_cool_until = 0.0   # after a 429: no seeding until then
-        self.seed_task = None
-        self.seed_skip = {}          # slug -> monotonic time before which a failed seed is not retried
+        self.rest_cool_until = 0.0   # after a 429: no REST book requests until then
         self.stream_msgs = 0
         self.stream_msgs_prev = 0
         self.stream_seen = set()     # slugs the stream has delivered a book for since connecting
@@ -663,29 +661,6 @@ def _on_stream_message(app, data):
         log.info("stream: message kind with fields %s", kind)
 
 
-async def seed_missing(app):
-    """REST-load (paced, held markets first) the subscribed markets that have no book yet. Stops on a 429 and waits 30 s."""
-    state = app["state"]
-    now = time.monotonic()
-    if now < state.rest_cool_until:
-        return
-    missing = [x for x in _wanted(app) if x in state.subscribed and x not in state.books and state.seed_skip.get(x, 0) <= now]
-    if not missing:
-        return
-    _, st = await refresh_books(app, only=missing)
-    if not st["throttled"]:
-        for x in missing:
-            if x not in state.books:
-                state.seed_skip[x] = time.monotonic() + 300     # a market REST won't give us: don't ask again for a while
-    log.info("stream seed: missing=%d ok=%d failed=%d throttled=%d", len(missing), st["ok"], st["bad"], st["throttled"])
-
-
-def _kick_seed(app):
-    state = app["state"]
-    if state.seed_task is None or state.seed_task.done():
-        state.seed_task = asyncio.create_task(seed_missing(app))
-
-
 def _stream_stats(app, force=False):
     cfg, state = app["cfg"], app["state"]
     now = time.monotonic()
@@ -699,7 +674,7 @@ def _stream_stats(app, force=False):
 
 
 async def stream_run(app):
-    """One connection to the markets stream: subscribe, seed every book from REST, then apply updates as they arrive."""
+    """One connection to the markets stream: subscribe (each subscription answers with a full book), then apply updates as they arrive."""
     cfg, state, key = app["cfg"], app["state"], app["key"]
     url = cfg.api_base.replace("https://", "wss://", 1).replace("http://", "ws://", 1) + "/v1/ws/markets"
     state.stream_state, state.subscribed = "starting", set()
@@ -712,13 +687,11 @@ async def stream_run(app):
             state.stream_seen = set()
             state.stats_next = time.monotonic() + min(10.0, cfg.stats_seconds)   # first counts after 10 s: do subscriptions send a book at once?
             log.info("stream: connected, subscribed=%d", len(state.subscribed))
-            _kick_seed(app)                   # books the stream hasn't delivered yet are loaded from REST, paced, in the background
             while True:
                 try:
                     msg = await ws.receive(timeout=min(cfg.book_seconds, 5.0))
                 except asyncio.TimeoutError:
                     await _subscribe_new(app, ws)          # pick up newly published candidates and newly held markets
-                    _kick_seed(app)                        # a quiet market may not send anything for a long time: seed it
                     _stream_stats(app)
                     continue
                 if msg.type == WSMsgType.TEXT:
@@ -734,8 +707,6 @@ async def stream_run(app):
     except Exception as e:
         log.warning("stream: failed: %s", type(e).__name__)
     finally:
-        if state.seed_task is not None and not state.seed_task.done():
-            state.seed_task.cancel()
         state.stream_failures += 1
         state.stream_backoff_until = time.monotonic() + min(cfg.ws_backoff * 2 ** (state.stream_failures - 1), 60.0)
         state.stream_state, state.subscribed = "backoff", set()
