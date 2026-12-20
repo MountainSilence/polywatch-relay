@@ -365,8 +365,13 @@ class WsProbeTests(unittest.IsolatedAsyncioTestCase):
         async def cand(request):
             return web.json_response({"slugs": ["c1", "c2", "bad", "one"]})
 
+        async def rest_book(request):   # same as the last stream message
+            px = lambda v: {"value": v, "currency": "USD"}
+            return web.json_response({"marketData": {"bids": [{"px": px("0.90"), "qty": "10"}], "offers": [{"px": px("0.92"), "qty": "7"}]}})
+
         up.router.add_get("/v1/ws/markets", ws_markets)
         up.router.add_get("/cand.json", cand)
+        up.router.add_get("/gw/markets/{slug}/book", rest_book)
         server = TestServer(up)
         await server.start_server()
         base = str(server.make_url("")).rstrip("/")
@@ -396,6 +401,9 @@ class WsProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bids:list[2]", text)                    # shape: field names with types
         self.assertIn("MARKET_STATE_OPEN", text)               # protocol constants are fine to log
         self.assertIn("markets=1 first_message_levels bids=2..2 offers=1..1 | later_messages=2 levels bids=1..2 offers=1..1 | same_as_previous=1 different=1 | best_first_order=True", text)
+        self.assertIn("ws probe vs REST book: compared=1 identical=1 | rest_levels bids=[1] offers=[1] | last_ws_levels bids=[1] offers=[1]", text)
+        self.assertIn("lastTradePx:dict{", text)               # stats field names are visible
+        self.assertIn("nested=bestBid:dict{", text)            # lite message: nested objects described
         for slug in ("c1", "c2", "bad", "one"):
             self.assertNotRegex(text, r"\b%s\b" % slug)       # no market names
         for value in ("0.90", "0.92", "0.91", "2026-12-19"):

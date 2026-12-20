@@ -541,10 +541,12 @@ class WsProbe:
         _enums(msg, k["enums"])
         if k["shape"] is None:
             k["shape"] = _describe(msg)   # the payload's own fields with their types
-            inner = next(iter(msg.values()), None)
+            inner = next((x for x in msg.values() if isinstance(x, dict)), None)   # messages also carry requestId and subscriptionType
             lv = _levels(inner)
             if lv:
                 k["shape"] += " | level=" + (_describe(lv[0][0]) if lv[0] else "none") + " | stats=" + _describe(inner.get("stats"))
+            elif inner:
+                k["shape"] += " | nested=" + ",".join("%s:%s" % (n, _describe(v)) for n, v in sorted(inner.items()) if isinstance(v, dict))
         for inner in msg.values():
             lv = _levels(inner)
             if not lv:
@@ -629,6 +631,42 @@ async def ws_probe(app):
         log.warning("ws probe: failed: %s", type(e).__name__)
     for line in probe.lines():
         log.info(line)
+    if probe.books:
+        log.info(await _compare_with_rest(app, probe))
+
+
+def _book_sig(md):
+    return tuple(_px_qty(x) for x in md.get("bids", [])) + (None,) + tuple(_px_qty(x) for x in md.get("offers", []))
+
+
+async def _compare_with_rest(app, probe):
+    """Fetch the REST book of each probed market and compare level counts and contents with the last stream message."""
+    cfg, session = app["cfg"], app["session"]
+    n = same = 0
+    rest_b, rest_o, ws_b, ws_o = [], [], [], []
+    for slug, hist in probe.books.items():
+        try:
+            status, text = await fetch_book(cfg, session, slug)
+            if text is None:
+                continue
+            j = json.loads(text)
+            md = j.get("marketData", j) if isinstance(j, dict) else {}
+            sig = _book_sig(md)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            continue
+        n += 1
+        last = hist[-1]
+        cut = last.index(None)
+        ws_b.append(cut)
+        ws_o.append(len(last) - cut - 1)
+        cut2 = sig.index(None)
+        rest_b.append(cut2)
+        rest_o.append(len(sig) - cut2 - 1)
+        same += sig == last
+    return ("ws probe vs REST book: compared=%d identical=%d | rest_levels bids=%s offers=%s | last_ws_levels bids=%s offers=%s"
+            % (n, same, rest_b, rest_o, ws_b, ws_o))
 
 
 # ---- HTTP ----
