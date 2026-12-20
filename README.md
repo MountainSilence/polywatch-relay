@@ -12,7 +12,7 @@ live order books. Today it only does REST polling.
 
 - `GET /health` — no auth; `{ok, lastSuccessAgeSec, lastError}`. No position data.
 - `GET /positions` — requires `Authorization: Bearer <RELAY_TOKEN>`. Returns
-  `{"asOf": <epoch s>, "positions": {"<market slug>": {"side": "YES"|"NO", "qty": <contracts>, "cost": <dollars paid or null>, "value": <dollars it is worth now (API cashValue) or null>, "title": "<market title>", "outcome": "<outcome, empty for plain Yes/No markets>"}}}`. Returns 503 if the last
+  `{"asOf": <epoch s>, "positions": {"<market slug>": {"side": "YES"|"NO", "qty": <contracts>, "cost": <dollars paid or null>, "value": <dollars it is worth now (API cashValue) or null>, "title": "<market title>", "outcome": "<outcome, empty for plain Yes/No markets>", "event": "<the event's slug, when known; the page builds the market link from it>"}}}`. Returns 503 if the last
   successful poll is older than `STALE_SECONDS`, so the page never shows stale markers as current.
   `balance` is the numeric fields of the account's USD entry from `GET /v1/account/balances` (e.g. buying power), or null if that call is failing or stale. Expired (settled) positions are left out; only live ones count as held.
 - `GET /books` — requires the same bearer token. Returns `{"asOf": <epoch s>, "staleAfter": <s>, "books": {"<slug>": {"at": <epoch s fetched>, "d": <the gateway book JSON as fetched>}}}`, gzip-compressed when the client accepts it. The books are public data: the scan's candidate markets (read from `CANDIDATES_URL`, the `candidates.json` the scan publishes next to the page) plus the held markets. A book that failed to fetch is absent; the page treats a book older than `staleAfter` seconds as missing and fetches that one directly.

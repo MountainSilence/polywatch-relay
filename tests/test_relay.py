@@ -190,6 +190,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.02)
         self.assertEqual(body["positions"]["one"]["end"], int(datetime(2026, 12, 20, 4, 59, tzinfo=timezone.utc).timestamp()))   # the event's own end beats the market record's padded one
         self.assertNotIn("eventSlug", body["positions"]["one"])                          # internal, never served
+        self.assertEqual(body["positions"]["one"]["event"], "ev-one")                    # the event's slug is served so the page can link the position to its market
+        self.assertNotIn("event", body["positions"]["two"])                              # no event slug known: no link
         self.client.app["state"].cand_ends = {"one": 1797000000}
         body = await (await self.client.get("/positions", headers={"Authorization": f"Bearer {TOKEN}"})).json()
         self.assertEqual(body["positions"]["one"]["end"], 1797000000)                    # the scan's published time wins

@@ -1153,7 +1153,15 @@ async def positions(request):
         return web.json_response({"error": "stale"}, status=503, headers={"Cache-Control": "no-store"})
     cash_fresh = state.balance_at is not None and (time.monotonic() - state.balance_at) <= cfg.stale_seconds
     ends = state.cand_ends   # the scan's end time for a market that is also a candidate; else the one looked up from the market record
-    held = {k: ({**p, "end": ends[k]} if k in ends else p) for k, p in state.positions.items()}
+    held = {}
+    for k, p in state.positions.items():
+        q = dict(p)
+        if k in ends:
+            q["end"] = ends[k]
+        ev = state.event_of.get(k)
+        if isinstance(ev, str) and ev:
+            q["event"] = ev   # the event's slug (public): the page links a position to its market page with it
+        held[k] = q
     return web.json_response({"asOf": int(state.ok_epoch), "positions": held,
                               "balance": state.balance if cash_fresh else None},
                              headers={"Cache-Control": "no-store"})
