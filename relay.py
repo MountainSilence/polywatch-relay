@@ -124,7 +124,7 @@ def _parse_tiers(text):
             continue
         if v > 0:
             out.add(v)
-    return sorted(out) or [10, 20, 50, 100, 200]
+    return sorted(out) or [5, 10, 20, 50, 100, 200]
 
 
 class Config:
@@ -134,7 +134,7 @@ class Config:
         self.secret = env.get("PM_SECRET", "").strip()
         self.token = env.get("RELAY_TOKEN", "").strip()
         self.public_token = env.get("PUBLIC_TOKEN", "").strip()            # optional second token: may read /rows (public market data) but never /positions or /books
-        self.tiers = _parse_tiers(env.get("TIERS", "10,20,50,100,200"))      # win sizes every row summary carries ($)
+        self.tiers = _parse_tiers(env.get("TIERS", "5,10,20,50,100,200"))      # win sizes every row summary carries ($)
         self.api_base = env.get("PM_API_BASE", "https://api.polymarket.us").rstrip("/")
         self.allowed_origin = env.get("ALLOWED_ORIGIN", "https://mountainsilence.github.io").strip()
         self.poll_seconds = float(env.get("POLL_SECONDS", "20"))

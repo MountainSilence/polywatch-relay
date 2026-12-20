@@ -717,7 +717,7 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         status, body = await self.rows(want=["c1", "c2", "c3", "one", "two"])
         self.assertEqual(body["scope"], "full")
-        self.assertEqual(body["tiers"], [10, 20, 50, 100, 200])
+        self.assertEqual(body["tiers"], [5, 10, 20, 50, 100, 200])
         c1, c2, c3, one = (body["rows"][k]["s"] for k in ("c1", "c2", "c3", "one"))
         self.assertEqual(c1["o"], 1)
         self.assertAlmostEqual(c1["p"], 0.91)
@@ -742,9 +742,9 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
                 "offers": [{"px": self.PX("0.92"), "qty": "4000"}], "stats": {"openInterest": "7", "sharesTraded": "99"}}
         for ws in self.sockets:
             await ws.send_json({"marketData": deep, "requestId": "x", "subscriptionType": "SUBSCRIPTION_TYPE_MARKET_DATA"})
-        status, body = await self.rows(want=["c1"], until=lambda b: len(b["rows"]["c1"]["s"]["L"]["w"]) == 5)
+        status, body = await self.rows(want=["c1"], until=lambda b: len(b["rows"]["c1"]["s"]["L"]["w"]) == 6)
         w = body["rows"]["c1"]["s"]["L"]["w"]
-        self.assertEqual(sorted(w, key=int), ["10", "20", "50", "100", "200"])
+        self.assertEqual(sorted(w, key=int), ["5", "10", "20", "50", "100", "200"])
         self.assertAlmostEqual(w["10"][0], rowmath.walk([(0.92, 4000.0, 0.10)], 10)[0], places=4)   # stake to win $10 at the 92c offer with a 10% fee
         self.assertEqual(body["rows"]["c1"]["s"]["st"]["oi"], 7.0)
 
