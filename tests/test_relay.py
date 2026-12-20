@@ -145,5 +145,17 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status, 503)
 
 
+
+class ProbeTests(unittest.TestCase):
+    def test_probe_reports_types_not_values(self):
+        payload = {"positions": {"secret-slug": {
+            "netPositionDecimal": "-12.5", "avgPx": "0.2731", "cost": {"value": "3.41", "currency": "USD"},
+            "marketMetadata": {"title": "Private Title"}}}}
+        out = repr(relay.probe_payload(payload))
+        for leaked in ("secret-slug", "12.5", "0.2731", "3.41", "Private Title", "USD"):
+            self.assertNotIn(leaked, out)
+        self.assertIn("title:str(text)", out)
+        self.assertIn("decimals=4", out)
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,66 @@ log = logging.getLogger("relay")
 POSITIONS_PATH = "/v1/portfolio/positions"
 MAX_PAGES = 20
 
+MONEY_FIELDS = ("cost", "avgPx", "costPerShare", "baseCost", "cashValue", "realized", "fees")
+
+
+def _describe(v, depth=0):
+    """Type description only, never a value: str(numeric, decimals=N), dict{key:type}, ..."""
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "bool"
+    if isinstance(v, (int, float)):
+        return "int" if isinstance(v, int) else "float"
+    if isinstance(v, str):
+        try:
+            d = Decimal(v)
+        except (InvalidOperation, ValueError):
+            return "str(text)"
+        return "str(numeric,decimals=%d)" % max(0, -d.as_tuple().exponent)
+    if isinstance(v, list):
+        return "list[%d]" % len(v)
+    if isinstance(v, dict):
+        if depth >= 2:
+            return "dict{...}"
+        return "dict{" + ",".join(f"{k}:{_describe(x, depth + 1)}" for k, x in sorted(v.items())) + "}"
+    return type(v).__name__
+
+
+def _num(v):
+    """Pull a Decimal out of a number, numeric string or {value: ...} object, else None."""
+    if isinstance(v, dict):
+        v = v.get("value", v.get("amount"))
+    try:
+        return Decimal(str(v))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def probe_payload(payload):
+    """Diagnostic for learning units: field TYPES and unit-scale flags, never values."""
+    raw = payload.get("positions") if isinstance(payload, dict) else None
+    items = list(raw.values()) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    items = [p for p in items if isinstance(p, dict) and p.get("expired") is not True]
+    types = {}
+    for f in MONEY_FIELDS + ("marketMetadata", "netPositionDecimal", "qtyBoughtDecimal"):
+        seen = sorted({_describe(p.get(f)) for p in items if f in p})
+        if seen:
+            types[f] = seen
+    ratios = set()
+    for p in items:
+        q, c, a = _num(p.get("netPositionDecimal")), _num(p.get("cost")), _num(p.get("avgPx"))
+        if q and c is not None and a:
+            ratios.add(str(round(abs(c / (q * a)), 2)))
+    in_unit = [_num(p.get("avgPx")) for p in items if _num(p.get("avgPx")) is not None]
+    flags = {
+        "n": len(items),
+        "avgPx_all_in_0_1": all(Decimal(0) <= x <= 1 for x in in_unit) if in_unit else None,
+        "avgPx_all_in_0_100": all(Decimal(0) <= x <= 100 for x in in_unit) if in_unit else None,
+        "cost_over_qty_avgPx": sorted(ratios)[:5],
+    }
+    return types, flags
+
 
 class UpstreamError(Exception):
     def __init__(self, status, retry_after=None):
@@ -54,6 +114,7 @@ class State:
         self.last_error = None       # short class/status string, no payloads
         self.shape = None            # field names seen, to log only on change
         self.summary = None          # count summary, to log only on change
+        self.probe = None            # type diagnostic, to log only on change
 
 
 def parse_positions(payload):
@@ -95,7 +156,7 @@ def parse_positions(payload):
 async def fetch_positions(cfg, key, session):
     """Return (positions, stats, top_keys, pos_keys); stats are counts/flags only."""
     merged = {}
-    stats = {"unparsed": 0, "expired": 0, "pages": 0, "eof": None, "truncated": False}
+    stats = {"unparsed": 0, "expired": 0, "pages": 0, "eof": None, "truncated": False, "probe": None}
     top_keys, pos_keys = [], []
     cursor, seen = None, set()
     for _ in range(MAX_PAGES):
@@ -107,6 +168,8 @@ async def fetch_positions(cfg, key, session):
                 raise UpstreamError(r.status, float(ra) if ra and ra.replace(".", "", 1).isdigit() else None)
             payload = await r.json(content_type=None)
         page, page_stats, top_keys, pos_keys = parse_positions(payload)
+        if stats["probe"] is None:
+            stats["probe"] = probe_payload(payload)
         merged.update(page)
         stats["unparsed"] += page_stats["unparsed"]
         stats["expired"] += page_stats["expired"]
@@ -138,6 +201,10 @@ async def poll_loop(app):
             if shape != state.shape:
                 state.shape = shape
                 log.info("positions shape: top-level fields=%s position fields=%s", top_keys, pos_keys)
+            probe = repr(stats.get("probe"))
+            if probe != state.probe:
+                state.probe = probe
+                log.info("positions types (diagnostic, no values): %s", probe)
             summary = (len(positions), stats["expired"], stats["unparsed"], stats["pages"],
                        stats["eof"], stats["truncated"])
             if summary != state.summary:
