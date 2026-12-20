@@ -108,7 +108,7 @@ class Config:
 
 class State:
     def __init__(self):
-        self.positions = {}          # slug -> "YES" | "NO"
+        self.positions = {}          # slug -> {side, qty, cost, name}
         self.ok_at = None            # monotonic time of last successful poll
         self.ok_epoch = None         # wall-clock time of last successful poll
         self.last_error = None       # short class/status string, no payloads
@@ -117,8 +117,21 @@ class State:
         self.probe = None            # type diagnostic, to log only on change
 
 
+def _display_name(meta):
+    """'Title: Outcome' for multi-outcome markets, the bare title for plain Yes/No ones."""
+    if not isinstance(meta, dict):
+        return None
+    title = str(meta.get("title") or "").strip()
+    outcome = str(meta.get("outcome") or "").strip()
+    if not title:
+        return outcome or None
+    if outcome and outcome.lower() not in ("yes", "no") and outcome.lower() not in title.lower():
+        return f"{title}: {outcome}"
+    return title
+
+
 def parse_positions(payload):
-    """Return ({slug: side}, {"unparsed": n, "expired": n}, top_keys, position_keys).
+    """Return ({slug: {side, qty, cost, name}}, {"unparsed": n, "expired": n}, top_keys, position_keys).
 
     Expired positions (settled markets) are left out: HELD means a live position.
     """
@@ -149,7 +162,13 @@ def parse_positions(payload):
             continue
         if not slug or q == 0:
             continue
-        out[slug] = "YES" if q > 0 else "NO"
+        cost = _num(p.get("cost"))
+        out[slug] = {
+            "side": "YES" if q > 0 else "NO",
+            "qty": float(abs(q)),                      # contracts; each pays $1 if it wins
+            "cost": None if cost is None else float(cost),  # dollars paid (cost basis)
+            "name": _display_name(p.get("marketMetadata")),
+        }
     return out, {"unparsed": unparsed, "expired": expired}, sorted(payload.keys()), sorted(pos_keys)
 
 

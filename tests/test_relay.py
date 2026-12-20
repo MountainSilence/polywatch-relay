@@ -57,9 +57,25 @@ class ParseTests(unittest.TestCase):
             "f-market": {"netPositionDecimal": "2", "expired": False},
         }, "nextCursor": ""}
         out, stats, top, pos = relay.parse_positions(payload)
-        self.assertEqual(out, {"a-market": "YES", "b-market": "NO", "f-market": "YES"})
+        self.assertEqual({k: v["side"] for k, v in out.items()},
+                         {"a-market": "YES", "b-market": "NO", "f-market": "YES"})
+        self.assertEqual(out["a-market"]["qty"], 12.5)
+        self.assertEqual(out["b-market"]["qty"], 3.0)
+        self.assertIsNone(out["a-market"]["cost"])
         self.assertEqual(stats, {"unparsed": 1, "expired": 1})
         self.assertEqual(top, ["nextCursor", "positions"])
+
+    def test_money_and_name(self):
+        payload = {"positions": {
+            "x": {"netPositionDecimal": "-20.0000", "cost": {"currency": "USD", "value": "6.5000"},
+                  "marketMetadata": {"title": "Top Movie", "outcome": "Movie A"}},
+            "y": {"netPositionDecimal": "5", "cost": {"currency": "USD", "value": "4.1"},
+                  "marketMetadata": {"title": "Fed holds rates in January", "outcome": "Yes"}},
+        }}
+        out = relay.parse_positions(payload)[0]
+        self.assertEqual(out["x"], {"side": "NO", "qty": 20.0, "cost": 6.5, "name": "Top Movie: Movie A"})
+        self.assertEqual(out["y"]["name"], "Fed holds rates in January")
+        self.assertEqual(out["y"]["cost"], 4.1)
 
     def test_missing_positions_raises(self):
         with self.assertRaises(ValueError):
@@ -105,7 +121,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
     async def test_positions_paginated_signed_and_authed(self):
         r = await self.wait_fresh()
         body = await r.json()
-        self.assertEqual(body["positions"], {"one": "YES", "two": "NO"})
+        self.assertEqual({k: v["side"] for k, v in body["positions"].items()}, {"one": "YES", "two": "NO"})
         self.assertIn("p2", self.calls)
         self.assertEqual(r.headers["Cache-Control"], "no-store")
 

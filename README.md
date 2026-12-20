@@ -12,7 +12,7 @@ live order books. Today it only does REST polling.
 
 - `GET /health` — no auth; `{ok, lastSuccessAgeSec, lastError}`. No position data.
 - `GET /positions` — requires `Authorization: Bearer <RELAY_TOKEN>`. Returns
-  `{"asOf": <epoch s>, "positions": {"<market slug>": "YES" | "NO"}}`. Returns 503 if the last
+  `{"asOf": <epoch s>, "positions": {"<market slug>": {"side": "YES"|"NO", "qty": <contracts>, "cost": <dollars paid or null>, "name": "<title or Title: Outcome>"}}}`. Returns 503 if the last
   successful poll is older than `STALE_SECONDS`, so the page never shows stale markers as current.
   Expired (settled) positions are left out; only live ones count as held.
 - CORS allows only `ALLOWED_ORIGIN`.
