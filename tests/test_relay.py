@@ -105,6 +105,12 @@ class OutcomeTests(unittest.TestCase):
         self.assertIsNone(relay.market_end({"slug": "plain-market"}))
         self.assertIsNone(relay.market_end({"endDate": "garbage"}))
 
+    def test_parse_positions_keeps_the_event_slug_for_the_end_lookup(self):
+        out = relay.parse_positions({"positions": {"x": {"netPositionDecimal": "3", "marketMetadata": {"title": "T", "outcome": "Yes", "eventSlug": "ev-x"}},
+                                                    "y": {"netPositionDecimal": "2", "marketMetadata": {"title": "T"}}}})[0]
+        self.assertEqual(out["x"]["eventSlug"], "ev-x")
+        self.assertNotIn("eventSlug", out["y"])
+
     def test_pick_outcome_matches_scan_rule(self):
         q = "UFC Lightweight Champion on Dec 31, 2026"
         self.assertEqual(relay.pick_outcome({"title": "Justin Gaethje"}, q), "Justin Gaethje")
@@ -122,11 +128,16 @@ def upstream_app(calls):
         calls.append(request.query.get("cursor"))
         if request.query.get("cursor") == "p2":
             return web.json_response({"positions": {"two": {"netPositionDecimal": "-1"}}})
-        return web.json_response({"positions": {"one": {"netPositionDecimal": "5"}}, "nextCursor": "p2"})
+        return web.json_response({"positions": {"one": {"netPositionDecimal": "5", "marketMetadata": {"eventSlug": "ev-one"}}}, "nextCursor": "p2"})
     async def market(request):
         if request.match_info["slug"] == "one":
             return web.json_response({"market": {"title": "Connor Closs", "question": "The Voice Winner", "endDate": "2026-12-21T05:00:00Z"}})
         return web.json_response({"error": "nope"}, status=404)
+    async def events(request):
+        # the event's own endDate is the real one; the market record's endDate (above) is padded later
+        if request.query.get("slug") == "ev-one":
+            return web.json_response([{"slug": "ev-one", "endDate": "2026-12-20T04:59:00Z"}])
+        return web.json_response([])
     async def balances(request):
         return web.json_response({"balances": [{"currency": "USD", "buyingPower": "123.4500", "currentBalance": "150.0000",
                                                 "lastUpdated": "2026-12-20T00:00:00Z"}]})
@@ -134,6 +145,7 @@ def upstream_app(calls):
     app.router.add_get(relay.BALANCES_PATH, balances)
     app.router.add_get(relay.POSITIONS_PATH, handler)
     app.router.add_get("/gw/market/slug/{slug}", market)
+    app.router.add_get("/gw/events", events)
     return app
 
 
@@ -175,7 +187,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             if body["positions"]["one"].get("end"):
                 break
             await asyncio.sleep(0.02)
-        self.assertEqual(body["positions"]["one"]["end"], int(datetime(2026, 12, 21, 5, tzinfo=timezone.utc).timestamp()))   # from the lookup
+        self.assertEqual(body["positions"]["one"]["end"], int(datetime(2026, 12, 20, 4, 59, tzinfo=timezone.utc).timestamp()))   # the event's own end beats the market record's padded one
+        self.assertNotIn("eventSlug", body["positions"]["one"])                          # internal, never served
         self.client.app["state"].cand_ends = {"one": 1797000000}
         body = await (await self.client.get("/positions", headers={"Authorization": f"Bearer {TOKEN}"})).json()
         self.assertEqual(body["positions"]["one"]["end"], 1797000000)                    # the scan's published time wins
@@ -191,7 +204,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((body["positions"]["one"]["title"], body["positions"]["one"]["outcome"]),
                          ("The Voice Winner", "Connor Closs"))
         self.assertEqual(body["positions"]["two"]["outcome"], "")   # lookup failed: keeps the metadata fallback
-        self.assertEqual(body["positions"]["one"]["end"], int(datetime(2026, 12, 21, 5, tzinfo=timezone.utc).timestamp()))
+        self.assertEqual(body["positions"]["one"]["end"], int(datetime(2026, 12, 20, 4, 59, tzinfo=timezone.utc).timestamp()))
         self.assertNotIn("end", body["positions"]["two"])           # no market record, no end time
 
     async def test_balance_served_with_positions(self):
@@ -501,6 +514,10 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         await self.client.start_server()
         self.auth = {"Authorization": f"Bearer {TOKEN}"}
         self.state = self.client.app["state"]
+        for _ in range(200):                                       # the held markets (one, two) are known before anything asks for books
+            if {"one", "two"} <= set(self.state.positions):
+                break
+            await asyncio.sleep(0.01)
 
     async def asyncTearDown(self):
         await self.client.close()

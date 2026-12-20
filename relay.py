@@ -153,6 +153,10 @@ class State:
         self.shape = None            # field names seen, to log only on change
         self.summary = None          # count summary, to log only on change
         self.probe = None            # type diagnostic, to log only on change
+        self.event_of = {}           # held market slug -> its event slug (from the position's metadata)
+        self.event_end = {}          # event slug -> (end epoch, fetched at monotonic): the event's own endDate is the real one; markets' are padded
+        self.event_miss = {}         # event slug -> monotonic time of the last failed lookup
+        self.event_log = None
         self.names = {}              # slug -> (title, outcome, end epoch|None), from the public market record; never changes, cached
         self.name_miss = {}          # slug -> monotonic time of a failed lookup (retried after NAME_RETRY_SECONDS)
         self.names_log = None        # name-lookup counts, to log only on change
@@ -239,6 +243,9 @@ def parse_positions(payload):
             "value": None if value is None else float(value),  # dollars it is worth now (API cashValue)
         }
         out[slug]["title"], out[slug]["outcome"] = _title_outcome(p.get("marketMetadata"))
+        ev = (p.get("marketMetadata") or {}).get("eventSlug") if isinstance(p.get("marketMetadata"), dict) else None
+        if isinstance(ev, str) and ev:
+            out[slug]["eventSlug"] = ev                 # internal: used to look up the event's end date, then dropped before serving
     return out, {"unparsed": unparsed, "expired": expired}, sorted(payload.keys()), sorted(pos_keys)
 
 
@@ -353,6 +360,53 @@ async def lookup_name(cfg, session, slug):
     return title, pick_outcome(m, title), market_end(m)
 
 
+EVENT_TTL_SECONDS = 3600
+
+
+async def lookup_event_end(cfg, session, event_slug):
+    """Epoch seconds of the event's own endDate (GET {gateway}/events?slug=...), or None. A market's own endDate is padded
+    about two weeks past the real end (Oscars: ceremony Mar 14, market record Mar 28); the event's is the real one."""
+    async with session.get(f"{cfg.gateway_base}/events", params={"slug": event_slug},
+                           headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}) as r:
+        if r.status != 200:
+            return None
+        d = await r.json(content_type=None)
+    events = d if isinstance(d, list) else d.get("events") if isinstance(d, dict) else None
+    for e in events or []:
+        if isinstance(e, dict) and e.get("slug") == event_slug:
+            dt = _parse_dt(e.get("endDate"))
+            return int(dt.timestamp()) if dt else None
+    return None
+
+
+async def resolve_event_ends(app, slugs):
+    cfg, state, session = app["cfg"], app["state"], app["session"]
+    now, done = time.monotonic(), 0
+    for ev in dict.fromkeys(state.event_of[s] for s in slugs if s in state.event_of):
+        cached = state.event_end.get(ev)
+        if (cached and now - cached[1] < EVENT_TTL_SECONDS) or now - state.event_miss.get(ev, -1e9) < NAME_RETRY_SECONDS:
+            continue
+        if done >= NAME_LOOKUPS_PER_POLL:
+            break
+        done += 1
+        try:
+            end = await lookup_event_end(cfg, session, ev)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            end = None
+        if end:
+            state.event_end[ev] = (end, now)
+            state.event_miss.pop(ev, None)
+        else:
+            state.event_miss[ev] = now
+    evs = [state.event_of[s] for s in slugs if s in state.event_of]
+    counts = (sum(1 for e in evs if e in state.event_end), sum(1 for e in evs if e not in state.event_end))
+    if counts != state.event_log:
+        state.event_log = counts
+        log.info("event end lookup: resolved=%d unresolved=%d", *counts)
+
+
 async def resolve_names(app, slugs):
     cfg, state, session = app["cfg"], app["state"], app["session"]
     now, done = time.monotonic(), 0
@@ -414,12 +468,20 @@ async def poll_loop(app):
         delay = cfg.poll_seconds
         try:
             positions, stats, top_keys, pos_keys = await fetch_positions(cfg, key, session)
-            await resolve_names(app, list(positions))
             for slug, p in positions.items():
+                ev = p.pop("eventSlug", None)
+                if ev:
+                    state.event_of[slug] = ev
+            await resolve_names(app, list(positions))
+            await resolve_event_ends(app, list(positions))
+            for slug, p in positions.items():
+                market_end_at = None
                 if slug in state.names:
-                    p["title"], p["outcome"], end = state.names[slug]
-                    if end:
-                        p["end"] = end
+                    p["title"], p["outcome"], market_end_at = state.names[slug]
+                ev_end = state.event_end.get(state.event_of.get(slug), (None, 0))[0]
+                ends = [e for e in (market_end_at, ev_end) if e]
+                if ends:
+                    p["end"] = min(ends)          # the event's own end date beats a market's padded one
             state.positions = positions
             try:  # cash is separate: a failure here must not take the positions down
                 bal = await fetch_balances(cfg, key, session)
