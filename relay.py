@@ -76,12 +76,27 @@ def probe_payload(payload):
         q, c, a = _num(p.get("netPositionDecimal")), _num(p.get("cost")), _num(p.get("avgPx"))
         if q and c is not None and a:
             ratios.add(str(round(abs(c / (q * a)), 2)))
+    meta = {"outcome_empty": 0, "outcome_yes_no": 0, "outcome_in_title": 0, "outcome_other": 0,
+            "subject_name": 0, "subject_name_in_title": 0, "subject_name_in_outcome": 0, "slug_is_event_slug": 0}
+    for p in items:
+        m = p.get("marketMetadata") if isinstance(p.get("marketMetadata"), dict) else {}
+        title, outcome = str(m.get("title") or "").lower(), str(m.get("outcome") or "").strip().lower()
+        sj = m.get("subject") if isinstance(m.get("subject"), dict) else {}
+        sname = str(sj.get("name") or "").strip().lower()
+        meta["outcome_empty" if not outcome else "outcome_yes_no" if outcome in ("yes", "no")
+             else "outcome_in_title" if outcome in title else "outcome_other"] += 1
+        if sname:
+            meta["subject_name"] += 1
+            meta["subject_name_in_title"] += sname in title
+            meta["subject_name_in_outcome"] += bool(outcome) and sname in outcome
+        meta["slug_is_event_slug"] += bool(m.get("slug")) and m.get("slug") == m.get("eventSlug")
     in_unit = [_num(p.get("avgPx")) for p in items if _num(p.get("avgPx")) is not None]
     flags = {
         "n": len(items),
         "avgPx_all_in_0_1": all(Decimal(0) <= x <= 1 for x in in_unit) if in_unit else None,
         "avgPx_all_in_0_100": all(Decimal(0) <= x <= 100 for x in in_unit) if in_unit else None,
         "cost_over_qty_avgPx": sorted(ratios)[:5],
+        "meta_counts": meta,
     }
     return types, flags
 
