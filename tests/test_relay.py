@@ -721,6 +721,9 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         c1, c2, c3, one = (body["rows"][k]["s"] for k in ("c1", "c2", "c3", "one"))
         self.assertEqual(c1["o"], 1)
         self.assertAlmostEqual(c1["p"], 0.91)
+        self.assertEqual(body["rows"]["c1"]["m"], ["YES", 0.10])     # the side and fee the lines were computed for: the page checks them against its own row
+        self.assertNotIn("m", body["rows"]["c3"])
+        self.assertNotIn("m", body["rows"]["one"])
         self.assertEqual(c1["L"]["p0"], 0.92)                        # YES buys the offers
         self.assertEqual(c1["L"]["w"], {})                           # a 7-contract offer pays nothing near $10
         self.assertEqual(c2["L"]["p0"], 0.10)                        # NO buys against the bids at 1 - bid

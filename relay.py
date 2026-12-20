@@ -1134,7 +1134,8 @@ async def rows(request):
     _demand(state)
     summ = row_summaries(request.app)
     body = {"asOf": int(time.time()), "staleAfter": int(cfg.book_stale_seconds), "scope": scope, "tiers": cfg.tiers,
-            "rows": {k: {"at": at, "s": s} for k, (at, s) in summ.items()}}
+            "rows": {k: ({"at": at, "s": s, "m": list(state.cand_meta[k])} if k in state.cand_meta else {"at": at, "s": s})
+                     for k, (at, s) in summ.items()}}
     resp = web.Response(text=json.dumps(body, separators=(",", ":")), content_type="application/json", headers={"Cache-Control": "no-store"})
     resp.enable_compression()
     return resp
