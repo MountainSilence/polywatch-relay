@@ -82,6 +82,14 @@ class ParseTests(unittest.TestCase):
             relay.parse_positions({"nope": 1})
 
 
+class BalanceTests(unittest.TestCase):
+    def test_shapes_and_no_leak_in_description(self):
+        self.assertEqual(relay.parse_balances({"buyingPower": {"value": "5.5", "currency": "USD"}}), {"buyingPower": 5.5})
+        self.assertEqual(relay.parse_balances({"balances": {"currency": "USD", "x": "2"}}), {"x": 2.0})
+        self.assertIsNone(relay.parse_balances({"balances": []}))
+        self.assertNotIn("123.45", relay._describe({"balances": [{"buyingPower": "123.4500"}]}))
+
+
 class OutcomeTests(unittest.TestCase):
     def test_pick_outcome_matches_scan_rule(self):
         q = "UFC Lightweight Champion on Dec 31, 2026"
@@ -105,7 +113,11 @@ def upstream_app(calls):
         if request.match_info["slug"] == "one":
             return web.json_response({"market": {"title": "Connor Closs", "question": "The Voice Winner"}})
         return web.json_response({"error": "nope"}, status=404)
+    async def balances(request):
+        return web.json_response({"balances": [{"currency": "USD", "buyingPower": "123.4500", "currentBalance": "150.0000",
+                                                "lastUpdated": "2026-12-20T00:00:00Z"}]})
     app = web.Application()
+    app.router.add_get(relay.BALANCES_PATH, balances)
     app.router.add_get(relay.POSITIONS_PATH, handler)
     app.router.add_get("/gw/market/slug/{slug}", market)
     return app
@@ -151,6 +163,10 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((body["positions"]["one"]["title"], body["positions"]["one"]["outcome"]),
                          ("The Voice Winner", "Connor Closs"))
         self.assertEqual(body["positions"]["two"]["outcome"], "")   # lookup failed: keeps the metadata fallback
+
+    async def test_balance_served_with_positions(self):
+        body = await (await self.wait_fresh()).json()
+        self.assertEqual(body["balance"], {"buyingPower": 123.45, "currentBalance": 150.0})
 
     async def test_page_stats_counts_only(self):
         await self.wait_fresh()

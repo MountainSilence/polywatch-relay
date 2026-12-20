@@ -24,6 +24,7 @@ from signer import load_private_key, sign_headers
 log = logging.getLogger("relay")
 
 POSITIONS_PATH = "/v1/portfolio/positions"
+BALANCES_PATH = "/v1/account/balances"
 MAX_PAGES = 20
 
 MONEY_FIELDS = ("cost", "avgPx", "costPerShare", "baseCost", "cashValue", "realized", "fees")
@@ -135,6 +136,9 @@ class State:
         self.names = {}              # slug -> (title, outcome), from the public market record; never changes, cached
         self.name_miss = {}          # slug -> monotonic time of a failed lookup (retried after NAME_RETRY_SECONDS)
         self.names_log = None        # name-lookup counts, to log only on change
+        self.balance = None          # {field: dollars} for the USD entry of /v1/account/balances
+        self.balance_at = None       # monotonic time of the last successful balance fetch
+        self.balance_log = None      # balance types / errors, to log only on change
 
 
 def _title_outcome(meta):
@@ -279,6 +283,33 @@ async def resolve_names(app, slugs):
         log.info("name lookup: resolved=%d unresolved=%d", *counts)
 
 
+async def fetch_balances(cfg, key, session):
+    headers = sign_headers(cfg.key_id, key, "GET", BALANCES_PATH)
+    async with session.get(cfg.api_base + BALANCES_PATH, headers=headers) as r:
+        if r.status != 200:
+            raise UpstreamError(r.status)
+        return await r.json(content_type=None)
+
+
+def parse_balances(payload):
+    """Numeric fields (dollars) of the account's USD balance entry, or None. Shape is only known from an unofficial SDK
+    (`balances: [{currency, buyingPower, currentBalance, ...}]`), so this accepts a list, a single object or a flat object."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get("balances")
+    entries = raw if isinstance(raw, list) else [raw] if isinstance(raw, dict) else [payload]
+    entries = [e for e in entries if isinstance(e, dict)]
+    pick = next((e for e in entries if str(e.get("currency", "USD")).upper() == "USD"), None) or (entries[0] if entries else None)
+    if not pick:
+        return None
+    out = {}
+    for k, v in pick.items():
+        n = _num(v)
+        if n is not None and k != "currency":
+            out[k] = float(n)
+    return out or None
+
+
 async def poll_loop(app):
     cfg, state, key = app["cfg"], app["state"], app["key"]
     session = app["session"]
@@ -292,6 +323,18 @@ async def poll_loop(app):
                 if slug in state.names:
                     p["title"], p["outcome"] = state.names[slug]
             state.positions = positions
+            try:  # cash is separate: a failure here must not take the positions down
+                bal = await fetch_balances(cfg, key, session)
+                state.balance, state.balance_at = parse_balances(bal), time.monotonic()
+                note = "balances types (no values): %s | numeric fields=%s" % (_describe(bal), sorted(state.balance or {}))
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                state.balance = None
+                note = "balances unavailable: %s" % (f"status {e.status}" if isinstance(e, UpstreamError) else type(e).__name__)
+            if note != state.balance_log:
+                state.balance_log = note
+                log.info(note)
             state.ok_at = time.monotonic()
             state.ok_epoch = time.time()
             state.last_error = None
@@ -373,7 +416,9 @@ async def positions(request):
     if not fresh:
         # Never serve stale markers as if they were current.
         return web.json_response({"error": "stale"}, status=503, headers={"Cache-Control": "no-store"})
-    return web.json_response({"asOf": int(state.ok_epoch), "positions": state.positions},
+    cash_fresh = state.balance_at is not None and (time.monotonic() - state.balance_at) <= cfg.stale_seconds
+    return web.json_response({"asOf": int(state.ok_epoch), "positions": state.positions,
+                              "balance": state.balance if cash_fresh else None},
                              headers={"Cache-Control": "no-store"})
 
 
