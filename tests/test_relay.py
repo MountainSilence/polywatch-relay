@@ -168,6 +168,19 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("p2", self.calls)
         self.assertEqual(r.headers["Cache-Control"], "no-store")
 
+    async def test_end_from_the_scans_candidate_list_beats_the_market_record_lookup(self):
+        body = await (await self.wait_fresh()).json()
+        for _ in range(100):
+            body = await (await self.client.get("/positions", headers={"Authorization": f"Bearer {TOKEN}"})).json()
+            if body["positions"]["one"].get("end"):
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(body["positions"]["one"]["end"], int(datetime(2026, 12, 21, 5, tzinfo=timezone.utc).timestamp()))   # from the lookup
+        self.client.app["state"].cand_ends = {"one": 1797000000}
+        body = await (await self.client.get("/positions", headers={"Authorization": f"Bearer {TOKEN}"})).json()
+        self.assertEqual(body["positions"]["one"]["end"], 1797000000)                    # the scan's published time wins
+        self.assertNotIn("end", body["positions"]["two"])
+
     async def test_outcome_comes_from_public_market_record(self):
         body = await (await self.wait_fresh()).json()
         for _ in range(100):
@@ -472,7 +485,7 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"marketData": self.book(bid, ask)})
 
         async def cand(request):
-            return web.json_response({"slugs": self.cands})
+            return web.json_response({"slugs": self.cands, "ends": {"c1": 1797915600, "c2": "soon", "c3": -5}})
 
         up.router.add_get("/v1/ws/markets", ws_markets)
         up.router.add_get("/gw/markets/{slug}/book", rest_book)
@@ -522,6 +535,11 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.5)
         self.assertEqual(len(self.rest_calls), n)                  # the stream feeds the books: no REST polling now
         self.assertEqual(self.state.stream_state, "ok")
+
+    async def test_candidate_end_times_are_read_and_junk_is_dropped(self):
+        await self.start()
+        await self.books(["c1"])
+        self.assertEqual(self.state.cand_ends, {"c1": 1797915600})
 
     async def test_subscriptions_are_chunked_at_100(self):
         await self.start(cands=["m%d" % i for i in range(150)])

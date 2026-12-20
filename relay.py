@@ -160,6 +160,8 @@ class State:
         self.balance_at = None       # monotonic time of the last successful balance fetch
         self.balance_log = None      # balance types / errors, to log only on change
         self.cand = []               # candidate slugs from the scan's public candidates.json
+        self.cand_ends = {}          # slug -> epoch end time the scan published for each candidate (accurate; preferred over the market-record lookup)
+        self.cand_ends = {}          # slug -> epoch end time the scan published for each candidate (accurate; beats a market-record lookup)
         self.cand_at = None          # monotonic time of the last successful candidate read
         self.books = {}              # slug -> (epoch fetched, JSON text of the public book); public data
         self.demand_at = None        # monotonic time of the last /positions or /books request
@@ -480,6 +482,8 @@ async def read_candidates(app):
         if not isinstance(slugs, list):
             raise ValueError("no slugs list")
         state.cand = [x for x in slugs if isinstance(x, str) and x][: cfg.books_max]
+        ends = data.get("ends")
+        state.cand_ends = {k: int(v) for k, v in ends.items() if isinstance(k, str) and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0} if isinstance(ends, dict) else {}
         state.cand_at = time.monotonic()
         note = None
     except asyncio.CancelledError:
@@ -1036,7 +1040,9 @@ async def positions(request):
         # Never serve stale markers as if they were current.
         return web.json_response({"error": "stale"}, status=503, headers={"Cache-Control": "no-store"})
     cash_fresh = state.balance_at is not None and (time.monotonic() - state.balance_at) <= cfg.stale_seconds
-    return web.json_response({"asOf": int(state.ok_epoch), "positions": state.positions,
+    ends = state.cand_ends   # the scan's end time for a market that is also a candidate; else the one looked up from the market record
+    held = {k: ({**p, "end": ends[k]} if k in ends else p) for k, p in state.positions.items()}
+    return web.json_response({"asOf": int(state.ok_epoch), "positions": held,
                               "balance": state.balance if cash_fresh else None},
                              headers={"Cache-Control": "no-store"})
 
