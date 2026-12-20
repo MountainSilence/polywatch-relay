@@ -240,7 +240,7 @@ class BooksTests(unittest.IsolatedAsyncioTestCase):
         await self.up.start_server()
         base = str(self.up.make_url("")).rstrip("/")
         env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN, "PM_API_BASE": base, "POLL_SECONDS": "0.05",
-               "GATEWAY_BASE": base + "/gw", "CANDIDATES_URL": base + "/cand.json", "BOOK_SECONDS": "0.05",
+               "GATEWAY_BASE": base + "/gw", "CANDIDATES_URL": base + "/cand.json", "BOOK_SECONDS": "0.05", "REST_GAP_SECONDS": "0",
                "DEMAND_SECONDS": "0.5", "CANDIDATE_SECONDS": "0.05", "WS_BOOKS": "0"}
         self.client = TestClient(TestServer(relay.make_app(relay.Config(env))))
         await self.client.start_server()
@@ -428,7 +428,8 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
             md["marketSlug"] = slug
         return md
 
-    async def start(self, cands=("c1", "c2", "c3"), refuse=False, close_after_subscribe=False, **extra):
+    async def start(self, cands=("c1", "c2", "c3"), refuse=False, close_after_subscribe=False, throttle_after=None, **extra):
+        self.throttle_after = throttle_after
         self.rest = {}              # slug -> (bid, ask) served by the REST book route
         self.rest_calls, self.handshakes, self.subs, self.sockets = [], 0, [], []
         self.cands = list(cands)
@@ -453,6 +454,8 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         async def rest_book(request):
             slug = request.match_info["slug"]
             self.rest_calls.append(slug)
+            if self.throttle_after is not None and len(self.rest_calls) > self.throttle_after:
+                return web.Response(status=429)
             bid, ask = self.rest.get(slug, ("0.90", "0.92"))
             return web.json_response({"marketData": self.book(bid, ask)})
 
@@ -467,7 +470,7 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         base = str(self.up.make_url("")).rstrip("/")
         env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN, "PM_API_BASE": base, "POLL_SECONDS": "5",
                "GATEWAY_BASE": base + "/gw", "CANDIDATES_URL": base + "/cand.json", "BOOK_SECONDS": "0.1",
-               "DEMAND_SECONDS": "1.5", "CANDIDATE_SECONDS": "0.05", "WS_BACKOFF_SECONDS": "0.05", "RECONCILE_SECONDS": "3600"}
+               "DEMAND_SECONDS": "1.5", "CANDIDATE_SECONDS": "0.05", "WS_BACKOFF_SECONDS": "0.05", "RECONCILE_SECONDS": "3600", "REST_GAP_SECONDS": "0", "STREAM_STATS_SECONDS": "0.2"}
         env.update(extra)
         self.client = TestClient(TestServer(relay.make_app(relay.Config(env))))
         await self.client.start_server()
@@ -594,7 +597,7 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bid_of(body, "c1"), "0.90")          # replaced from REST
         self.assertEqual(self.bid_of(body, "c2"), "0.50")          # left alone
         text = "\n".join(cm.output)
-        self.assertIn("compared=5 identical=3 replaced=1 differing_but_recent=1 failed=0", text)
+        self.assertIn("compared=5 of=5 identical=3 replaced=1 differing_but_recent=1 failed=0 throttled=0", text)
 
     async def test_dropped_candidates_leave_memory_and_responses(self):
         await self.start()
@@ -609,6 +612,65 @@ class StreamBooksTests(unittest.IsolatedAsyncioTestCase):
         await self.push("c3", "0.40")                              # still subscribed on the wire, but ignored
         await asyncio.sleep(0.2)
         self.assertNotIn("c3", (await self.books(["c1"]))["books"])
+
+    async def test_throttled_seed_stops_cools_down_and_the_stream_fills_the_rest(self):
+        await self.start(throttle_after=1)
+        for _ in range(100):
+            await self.client.get("/books", headers=self.auth)                  # the page asking keeps the relay working
+            if self.state.rest_cool_until > time.monotonic():
+                break
+            await asyncio.sleep(0.02)
+        self.assertGreater(self.state.rest_cool_until, time.monotonic())       # a 429 started the cool-down
+        await asyncio.sleep(0.4)
+        await self.client.get("/books", headers=self.auth)
+        n = len(self.rest_calls)
+        for _ in range(10):
+            await self.client.get("/books", headers=self.auth)
+            await asyncio.sleep(0.06)
+        self.assertEqual(len(self.rest_calls), n)                              # and nothing more is requested meanwhile
+        for slug in ("c1", "c2", "c3", "one", "two"):
+            await self.push(slug, "0.77")
+        body = await self.books(["c1", "c2", "c3", "one", "two"], until=lambda b: all(self.bid_of(b, s) == "0.77" for s in b["books"]))
+        self.assertEqual(self.state.stream_state, "ok")
+
+    async def test_stats_line_counts_messages_without_slugs(self):
+        with self.assertLogs("relay", level="INFO") as cm:
+            await self.start()
+            await self.books(["c1", "c2", "c3"])
+            await self.push("c1", "0.80")
+            await self.push("c2", "0.81")
+            await self.books(["c1"], until=lambda b: self.bid_of(b, "c2") == "0.81")
+            await asyncio.sleep(0.6)
+        lines = [x for x in cm.output if "stream stats:" in x]
+        self.assertTrue(lines)
+        self.assertRegex(lines[-1], r"msgs=2 \(\+\d+\) distinct=2 subscribed=5 books=5 wanted=5 cap=600")
+        for line in lines:
+            for slug in ("c1", "c2", "c3", "one", "two"):
+                self.assertNotRegex(line, r"\b%s\b" % slug)
+
+    async def test_reconcile_compares_a_rotating_sample(self):
+        await self.start(RECONCILE_SAMPLE="2")
+        await self.books(["c1", "c2", "c3", "one", "two"])
+        seen = []
+        for _ in range(3):
+            self.rest_calls.clear()
+            with self.assertLogs("relay", level="INFO") as cm:
+                await relay.reconcile(self.client.app)
+            self.assertIn("compared=2 of=5", "\n".join(cm.output))
+            self.assertEqual(len(self.rest_calls), 2)
+            seen.append(list(self.rest_calls))
+        self.assertEqual(len({s for batch in seen[:2] for s in batch}), 4)     # the first two rounds cover different books
+        self.assertEqual(len({s for batch in seen for s in batch}), 5)         # and three rounds wrap around the whole set
+
+    async def test_throttled_reconcile_is_not_counted_as_failure(self):
+        await self.start()
+        await self.books(["c1", "c2", "c3", "one", "two"])
+        self.throttle_after = 0
+        with self.assertLogs("relay", level="INFO") as cm:
+            await relay.reconcile(self.client.app)
+        text = "\n".join(cm.output)
+        self.assertIn("failed=0 throttled=1", text)
+        self.assertGreater(self.state.rest_cool_until, time.monotonic())
 
     async def test_logs_carry_no_slugs(self):
         with self.assertLogs("relay", level="INFO") as cm:

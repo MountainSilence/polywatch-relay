@@ -135,6 +135,9 @@ class Config:
         self.ws_books = env.get("WS_BOOKS", "1").strip() != "0"            # keep books from the markets stream (REST polling is the fallback)
         self.ws_backoff = float(env.get("WS_BACKOFF_SECONDS", "2"))        # first reconnect delay; doubles to 60 s
         self.reconcile_seconds = float(env.get("RECONCILE_SECONDS", "300"))  # how often the stream's books are checked against REST
+        self.reconcile_sample = int(env.get("RECONCILE_SAMPLE", "20"))        # books compared per reconcile (rotating, so all get covered over time)
+        self.rest_gap = float(env.get("REST_GAP_SECONDS", "0.25"))           # minimum spacing between our REST book requests (the gateway throttles bursts)
+        self.stats_seconds = float(env.get("STREAM_STATS_SECONDS", "60"))    # how often the stream's counts are logged
         self.ws_probe_delay = float(env.get("WS_PROBE_DELAY", "30"))
         self.ws_probe_seconds = float(env.get("WS_PROBE_SECONDS", "90"))
         self.port = int(env.get("PORT", "8080"))
@@ -169,6 +172,15 @@ class State:
         self.subscribed = set()      # slugs subscribed on the current connection (a book here is current while the stream is ok)
         self.sub_counter = 0
         self.reconcile_at = None
+        self.reconcile_cursor = 0
+        self.rest_next = 0.0         # pacer: earliest time (monotonic) the next REST book request may start
+        self.rest_cool_until = 0.0   # after a 429: no seeding until then
+        self.seed_task = None
+        self.seed_skip = {}          # slug -> monotonic time before which a failed seed is not retried
+        self.stream_msgs = 0
+        self.stream_msgs_prev = 0
+        self.stream_seen = set()     # slugs the stream has delivered a book for since connecting
+        self.stats_next = 0.0
         self.stream_kinds = set()    # non-book message kinds seen (field names only), to log each once
 
 
@@ -440,17 +452,31 @@ async def fetch_book(cfg, session, slug):
     return 200, text
 
 
+async def _pace(state, gap):
+    """Space out our REST book requests: one every `gap` seconds across all workers."""
+    now = time.monotonic()
+    at = max(state.rest_next, now)
+    state.rest_next = at + gap
+    if at > now:
+        await asyncio.sleep(at - now)
+
+
 async def refresh_books(app, only=None):
     """One pass over candidates + held markets (or just `only`), a few at a time. Returns (wanted, stats)."""
     cfg, state, session = app["cfg"], app["state"], app["session"]
     wanted = list(dict.fromkeys(state.cand + list(state.positions)))[: cfg.books_max]
     stats = {"ok": 0, "bad": 0, "throttled": 0, "bytes": 0, "codes": {}}
     queue = list(wanted if only is None else only)
+    held = set(state.positions)
+    queue = [x for x in queue if x not in held] + [x for x in queue if x in held]   # popped from the end: held markets first
     t_start = time.time()
 
     async def worker():
         while queue and not stats["throttled"]:
             slug = queue.pop()
+            await _pace(state, cfg.rest_gap)
+            if stats["throttled"]:
+                break
             try:
                 status, text = await fetch_book(cfg, session, slug)
             except asyncio.CancelledError:
@@ -468,6 +494,7 @@ async def refresh_books(app, only=None):
                 stats["bad"] += 1
                 if status == 429:
                     stats["throttled"] = 1
+                    state.rest_cool_until = time.monotonic() + 30
 
     await asyncio.gather(*(worker() for _ in range(max(1, cfg.book_workers))))
     if only is None:
@@ -510,11 +537,48 @@ def _on_stream_message(app, data):
         if slug in state.subscribed and slug in state.wanted:
             # every message is a complete book (verified by the probe), so the stored book is simply replaced
             state.books[slug] = (time.time(), json.dumps({"marketData": md}, separators=(",", ":")))
+            state.stream_msgs += 1
+            state.stream_seen.add(slug)
         return
     kind = "+".join(sorted(msg)) if isinstance(msg, dict) else type(msg).__name__
     if kind not in state.stream_kinds and "heartbeat" not in kind:
         state.stream_kinds.add(kind)
         log.info("stream: message kind with fields %s", kind)
+
+
+async def seed_missing(app):
+    """REST-load (paced, held markets first) the subscribed markets that have no book yet. Stops on a 429 and waits 30 s."""
+    state = app["state"]
+    now = time.monotonic()
+    if now < state.rest_cool_until:
+        return
+    missing = [x for x in _wanted(app) if x in state.subscribed and x not in state.books and state.seed_skip.get(x, 0) <= now]
+    if not missing:
+        return
+    _, st = await refresh_books(app, only=missing)
+    if not st["throttled"]:
+        for x in missing:
+            if x not in state.books:
+                state.seed_skip[x] = time.monotonic() + 300     # a market REST won't give us: don't ask again for a while
+    log.info("stream seed: missing=%d ok=%d failed=%d throttled=%d", len(missing), st["ok"], st["bad"], st["throttled"])
+
+
+def _kick_seed(app):
+    state = app["state"]
+    if state.seed_task is None or state.seed_task.done():
+        state.seed_task = asyncio.create_task(seed_missing(app))
+
+
+def _stream_stats(app, force=False):
+    cfg, state = app["cfg"], app["state"]
+    now = time.monotonic()
+    if not force and now < state.stats_next:
+        return
+    state.stats_next = now + cfg.stats_seconds
+    log.info("stream stats: msgs=%d (+%d) distinct=%d subscribed=%d books=%d wanted=%d cap=%d",
+             state.stream_msgs, state.stream_msgs - state.stream_msgs_prev, len(state.stream_seen),
+             len(state.subscribed), len(state.books), len(state.wanted), cfg.books_max)
+    state.stream_msgs_prev = state.stream_msgs
 
 
 async def stream_run(app):
@@ -526,19 +590,23 @@ async def stream_run(app):
         async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=15)) as ws_session, \
                 ws_session.ws_connect(url, headers=sign_headers(cfg.key_id, key, "GET", "/v1/ws/markets"), heartbeat=20) as ws:
             await _subscribe_new(app, ws)
-            await refresh_books(app)          # books exist at once; stream messages then keep them current
             state.stream_state, state.stream_failures, state.reconcile_at = "ok", 0, time.monotonic()
+            state.stream_msgs = state.stream_msgs_prev = 0
+            state.stream_seen = set()
+            state.stats_next = time.monotonic() + min(10.0, cfg.stats_seconds)   # first counts after 10 s: do subscriptions send a book at once?
             log.info("stream: connected, subscribed=%d", len(state.subscribed))
+            _kick_seed(app)                   # books the stream hasn't delivered yet are loaded from REST, paced, in the background
             while True:
                 try:
-                    msg = await ws.receive(timeout=cfg.book_seconds)
+                    msg = await ws.receive(timeout=min(cfg.book_seconds, 5.0))
                 except asyncio.TimeoutError:
-                    new = await _subscribe_new(app, ws)    # pick up newly published candidates and newly held markets
-                    if new:
-                        await refresh_books(app, only=new)  # a quiet market may not send anything for a long time: seed it
+                    await _subscribe_new(app, ws)          # pick up newly published candidates and newly held markets
+                    _kick_seed(app)                        # a quiet market may not send anything for a long time: seed it
+                    _stream_stats(app)
                     continue
                 if msg.type == WSMsgType.TEXT:
                     _on_stream_message(app, msg.data)
+                    _stream_stats(app)
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
                     log.warning("stream: closed by server (code %s)", ws.close_code)
                     break
@@ -549,6 +617,8 @@ async def stream_run(app):
     except Exception as e:
         log.warning("stream: failed: %s", type(e).__name__)
     finally:
+        if state.seed_task is not None and not state.seed_task.done():
+            state.seed_task.cancel()
         state.stream_failures += 1
         state.stream_backoff_until = time.monotonic() + min(cfg.ws_backoff * 2 ** (state.stream_failures - 1), 60.0)
         state.stream_state, state.subscribed = "backoff", set()
@@ -576,21 +646,33 @@ async def stop_stream(app):
 
 
 async def reconcile(app):
-    """Compare the streamed books with fresh REST copies. A mismatch on a book the stream has not touched for 45 s
-    (longer than the edge cache) means missed updates: take the REST copy. Counts only in the log."""
+    """Compare a rotating sample of streamed books with fresh REST copies (paced; stops on a 429). A mismatch on a book
+    the stream has not touched for 45 s (longer than the edge cache) means missed updates: take the REST copy."""
     cfg, state, session = app["cfg"], app["state"], app["session"]
-    slugs = [x for x in state.subscribed if x in state.books]
-    stats = {"same": 0, "replaced": 0, "recent": 0, "failed": 0}
-    queue = list(slugs)
+    state.reconcile_at = time.monotonic()
+    if time.monotonic() < state.rest_cool_until:
+        return
+    slugs = sorted(x for x in state.subscribed if x in state.books)
+    n = min(len(slugs), max(1, cfg.reconcile_sample))
+    start = state.reconcile_cursor % len(slugs) if slugs else 0
+    pick = [slugs[(start + i) % len(slugs)] for i in range(n)]
+    state.reconcile_cursor = start + n
+    stats = {"same": 0, "replaced": 0, "recent": 0, "failed": 0, "throttled": 0}
+    queue = list(pick)
 
     async def worker():
-        while queue:
+        while queue and not stats["throttled"]:
             slug = queue.pop()
-            if slug not in state.books:
+            await _pace(state, cfg.rest_gap)
+            if stats["throttled"] or slug not in state.books:
                 continue
             at, stored = state.books[slug]
             try:
                 status, text = await fetch_book(cfg, session, slug)
+                if status == 429:
+                    stats["throttled"] = 1
+                    state.rest_cool_until = time.monotonic() + 30
+                    continue
                 if text is None:
                     raise ValueError(status)
                 rest = json.loads(text)
@@ -609,9 +691,9 @@ async def reconcile(app):
                 stats["recent"] += 1
 
     await asyncio.gather(*(worker() for _ in range(max(1, cfg.book_workers))))
-    state.reconcile_at = time.monotonic()
-    log.info("stream reconcile: compared=%d identical=%d replaced=%d differing_but_recent=%d failed=%d",
-             len(slugs), stats["same"], stats["replaced"], stats["recent"], stats["failed"])
+    log.info("stream reconcile: compared=%d of=%d identical=%d replaced=%d differing_but_recent=%d failed=%d throttled=%d",
+             stats["same"] + stats["replaced"] + stats["recent"], len(slugs), stats["same"], stats["replaced"], stats["recent"],
+             stats["failed"], stats["throttled"])
 
 
 async def book_loop(app):
