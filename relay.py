@@ -126,7 +126,7 @@ class Config:
 
 class State:
     def __init__(self):
-        self.positions = {}          # slug -> {side, qty, cost, title, outcome}
+        self.positions = {}          # slug -> {side, qty, cost, value, title, outcome}
         self.ok_at = None            # monotonic time of last successful poll
         self.ok_epoch = None         # wall-clock time of last successful poll
         self.last_error = None       # short class/status string, no payloads
@@ -185,10 +185,12 @@ def parse_positions(payload):
         if not slug or q == 0:
             continue
         cost = _num(p.get("cost"))
+        value = _num(p.get("cashValue"))   # current value of the position, dollars
         out[slug] = {
             "side": "YES" if q > 0 else "NO",
             "qty": float(abs(q)),                      # contracts; each pays $1 if it wins
             "cost": None if cost is None else float(cost),  # dollars paid (cost basis)
+            "value": None if value is None else float(value),  # dollars it is worth now (API cashValue)
         }
         out[slug]["title"], out[slug]["outcome"] = _title_outcome(p.get("marketMetadata"))
     return out, {"unparsed": unparsed, "expired": expired}, sorted(payload.keys()), sorted(pos_keys)

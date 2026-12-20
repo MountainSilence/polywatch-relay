@@ -68,14 +68,16 @@ class ParseTests(unittest.TestCase):
     def test_money_and_name(self):
         payload = {"positions": {
             "x": {"netPositionDecimal": "-20.0000", "cost": {"currency": "USD", "value": "6.5000"},
+                  "cashValue": {"currency": "USD", "value": "18.2000"},
                   "marketMetadata": {"title": "Top Movie", "outcome": "Movie A"}},
             "y": {"netPositionDecimal": "5", "cost": {"currency": "USD", "value": "4.1"},
                   "marketMetadata": {"title": "Fed holds rates in January", "outcome": "Yes"}},
         }}
         out = relay.parse_positions(payload)[0]
-        self.assertEqual(out["x"], {"side": "NO", "qty": 20.0, "cost": 6.5, "title": "Top Movie", "outcome": "Movie A"})
+        self.assertEqual(out["x"], {"side": "NO", "qty": 20.0, "cost": 6.5, "value": 18.2, "title": "Top Movie", "outcome": "Movie A"})
         self.assertEqual((out["y"]["title"], out["y"]["outcome"]), ("Fed holds rates in January", ""))
         self.assertEqual(out["y"]["cost"], 4.1)
+        self.assertIsNone(out["y"]["value"])   # no cashValue -> null, the page falls back to contracts x odds
 
     def test_missing_positions_raises(self):
         with self.assertRaises(ValueError):
