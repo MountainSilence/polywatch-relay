@@ -14,6 +14,7 @@ import logging
 import os
 import sys
 import time
+from urllib.parse import quote
 from decimal import Decimal, InvalidOperation
 
 from aiohttp import ClientSession, ClientTimeout, web
@@ -118,6 +119,7 @@ class Config:
         self.allowed_origin = env.get("ALLOWED_ORIGIN", "https://mountainsilence.github.io").strip()
         self.poll_seconds = float(env.get("POLL_SECONDS", "20"))
         self.stale_seconds = float(env.get("STALE_SECONDS", "300"))
+        self.gateway_base = env.get("GATEWAY_BASE", "https://gateway.polymarket.us/v1").rstrip("/")
         self.port = int(env.get("PORT", "8080"))
 
 
@@ -130,6 +132,9 @@ class State:
         self.shape = None            # field names seen, to log only on change
         self.summary = None          # count summary, to log only on change
         self.probe = None            # type diagnostic, to log only on change
+        self.names = {}              # slug -> (title, outcome), from the public market record; never changes, cached
+        self.name_miss = {}          # slug -> monotonic time of a failed lookup (retried after NAME_RETRY_SECONDS)
+        self.names_log = None        # name-lookup counts, to log only on change
 
 
 def _title_outcome(meta):
@@ -216,6 +221,64 @@ async def fetch_positions(cfg, key, session):
     return merged, stats, top_keys, pos_keys
 
 
+NAME_RETRY_SECONDS = 300
+NAME_LOOKUPS_PER_POLL = 10
+
+
+def pick_outcome(market, question):
+    """Same rule as the scan's get_outcome: the market's own subtitle/title/long-side text, unless it is Yes/No or repeats the question."""
+    skip = {"", "yes", "no", (question or "").strip().lower()}
+    sides = market.get("marketSides") or []
+    long_side = next((x.get("description") for x in sides if isinstance(x, dict) and x.get("long")), None)
+    for v in (market.get("subtitle"), market.get("title"), long_side):
+        if isinstance(v, str) and v.strip().lower() not in skip:
+            return v.strip()
+    return ""
+
+
+async def lookup_name(cfg, session, slug):
+    """(title, outcome) from the public market record, or None. The position metadata's own title is the shared
+    question and its outcome is just Yes/No, so the real outcome (e.g. a candidate's name) has to come from here."""
+    url = f"{cfg.gateway_base}/market/slug/{quote(slug, safe='')}"
+    async with session.get(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"}) as r:
+        if r.status != 200:
+            return None
+        d = await r.json(content_type=None)
+    m = d.get("market") if isinstance(d, dict) and isinstance(d.get("market"), dict) else d
+    if not isinstance(m, dict):
+        return None
+    title = str(m.get("question") or m.get("title") or "").strip()
+    if not title:
+        return None
+    return title, pick_outcome(m, title)
+
+
+async def resolve_names(app, slugs):
+    cfg, state, session = app["cfg"], app["state"], app["session"]
+    now, done = time.monotonic(), 0
+    for slug in slugs:
+        if slug in state.names or now - state.name_miss.get(slug, -1e9) < NAME_RETRY_SECONDS:
+            continue
+        if done >= NAME_LOOKUPS_PER_POLL:
+            break
+        done += 1
+        try:
+            got = await lookup_name(cfg, session, slug)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            got = None
+        if got:
+            state.names[slug] = got
+            state.name_miss.pop(slug, None)
+        else:
+            state.name_miss[slug] = now
+    counts = (sum(1 for s in slugs if s in state.names), sum(1 for s in slugs if s not in state.names))
+    if counts != state.names_log:
+        state.names_log = counts
+        log.info("name lookup: resolved=%d unresolved=%d", *counts)
+
+
 async def poll_loop(app):
     cfg, state, key = app["cfg"], app["state"], app["key"]
     session = app["session"]
@@ -224,6 +287,10 @@ async def poll_loop(app):
         delay = cfg.poll_seconds
         try:
             positions, stats, top_keys, pos_keys = await fetch_positions(cfg, key, session)
+            await resolve_names(app, list(positions))
+            for slug, p in positions.items():
+                if slug in state.names:
+                    p["title"], p["outcome"] = state.names[slug]
             state.positions = positions
             state.ok_at = time.monotonic()
             state.ok_epoch = time.time()

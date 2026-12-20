@@ -28,6 +28,7 @@ live order books. Today it only does REST polling.
 | `ALLOWED_ORIGIN` | no | Default `https://mountainsilence.github.io` |
 | `POLL_SECONDS` | no | Default 20 |
 | `STALE_SECONDS` | no | Default 300 |
+| `GATEWAY_BASE` | no | Default `https://gateway.polymarket.us/v1`; the public API used once per held market (cached) to get its outcome name, since the position metadata only has the shared question and a Yes/No flag |
 | `PORT` | no | Railway sets this |
 
 ## Privacy rules

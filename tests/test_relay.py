@@ -82,6 +82,16 @@ class ParseTests(unittest.TestCase):
             relay.parse_positions({"nope": 1})
 
 
+class OutcomeTests(unittest.TestCase):
+    def test_pick_outcome_matches_scan_rule(self):
+        q = "UFC Lightweight Champion on Dec 31, 2026"
+        self.assertEqual(relay.pick_outcome({"title": "Justin Gaethje"}, q), "Justin Gaethje")
+        self.assertEqual(relay.pick_outcome({"title": q}, q), "")                     # plain yes/no market
+        self.assertEqual(relay.pick_outcome({"title": "Yes"}, q), "")
+        self.assertEqual(relay.pick_outcome({"title": q, "subtitle": "Above 80"}, q), "Above 80")
+        self.assertEqual(relay.pick_outcome({"title": q, "marketSides": [{"long": True, "description": "Over"}]}, q), "Over")
+
+
 def upstream_app(calls):
     async def handler(request):
         h = request.headers
@@ -91,8 +101,13 @@ def upstream_app(calls):
         if request.query.get("cursor") == "p2":
             return web.json_response({"positions": {"two": {"netPositionDecimal": "-1"}}})
         return web.json_response({"positions": {"one": {"netPositionDecimal": "5"}}, "nextCursor": "p2"})
+    async def market(request):
+        if request.match_info["slug"] == "one":
+            return web.json_response({"market": {"title": "Connor Closs", "question": "The Voice Winner"}})
+        return web.json_response({"error": "nope"}, status=404)
     app = web.Application()
     app.router.add_get(relay.POSITIONS_PATH, handler)
+    app.router.add_get("/gw/market/slug/{slug}", market)
     return app
 
 
@@ -102,7 +117,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.up = TestServer(upstream_app(self.calls))
         await self.up.start_server()
         env = {"PM_KEY_ID": "kid", "PM_SECRET": SECRET_32, "RELAY_TOKEN": TOKEN,
-               "PM_API_BASE": str(self.up.make_url("")).rstrip("/"), "POLL_SECONDS": "0.05"}
+               "PM_API_BASE": str(self.up.make_url("")).rstrip("/"), "POLL_SECONDS": "0.05",
+               "GATEWAY_BASE": str(self.up.make_url("")).rstrip("/") + "/gw"}
         self.client = TestClient(TestServer(relay.make_app(relay.Config(env))))
         await self.client.start_server()
 
@@ -124,6 +140,17 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({k: v["side"] for k, v in body["positions"].items()}, {"one": "YES", "two": "NO"})
         self.assertIn("p2", self.calls)
         self.assertEqual(r.headers["Cache-Control"], "no-store")
+
+    async def test_outcome_comes_from_public_market_record(self):
+        body = await (await self.wait_fresh()).json()
+        for _ in range(100):
+            body = await (await self.client.get("/positions", headers={"Authorization": f"Bearer {TOKEN}"})).json()
+            if body["positions"]["one"].get("outcome"):
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual((body["positions"]["one"]["title"], body["positions"]["one"]["outcome"]),
+                         ("The Voice Winner", "Connor Closs"))
+        self.assertEqual(body["positions"]["two"]["outcome"], "")   # lookup failed: keeps the metadata fallback
 
     async def test_page_stats_counts_only(self):
         await self.wait_fresh()
